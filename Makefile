@@ -1,7 +1,7 @@
 # Battle for Bikini Bottom (GameCube, NTSC-U) static recompilation project.
 # Drives DolRecomp (PowerPC to C) and ModernGekko (GameCube runtime).
-
-SHELL := /bin/sh
+# SHELL is left unset so Windows make can find sh.exe from Git Bash or MSYS2.
+# On Linux and macOS, make uses /bin/sh by default.
 
 DOLRECOMP_DIR     := lib/DolRecomp
 MODERNGEKKO_DIR   := lib/ModernGekko
