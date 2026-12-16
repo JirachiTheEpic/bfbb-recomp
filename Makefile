@@ -22,6 +22,16 @@ CMAKE_BUILD_TYPE ?= Release
 BUILD_TESTING ?= OFF
 PYTHON ?= python3
 
+# On Windows, load the Visual Studio x64 environment so CMake uses MSVC even
+# when another compiler such as Clang or GCC is also on PATH.
+ifeq ($(OS),Windows_NT)
+MSVC_RUN := sh scripts/run-with-msvc.sh
+MSVC_CMAKE_FLAGS := -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl
+else
+MSVC_RUN :=
+MSVC_CMAKE_FLAGS :=
+endif
+
 # Generated-code backend: portable C or native LLVM objects.
 BACKEND ?= c
 LLVM_DIR ?=
@@ -88,7 +98,7 @@ all: tools
 # --- Requirements and dependencies -------------------------------------------
 
 check:
-	@sh scripts/check-build.sh $(if $(filter 1 yes true,$(FETCH)),--fetch) \
+	@$(MSVC_RUN) sh scripts/check-build.sh $(if $(filter 1 yes true,$(FETCH)),--fetch) \
 		$(if $(filter llvm,$(BACKEND)),--llvm)
 
 submodules:
@@ -107,19 +117,21 @@ patches: submodules
 # --- Tools -------------------------------------------------------------------
 
 dolrecomp: submodules
-	cmake -S $(DOLRECOMP_DIR) -B $(DOLRECOMP_BUILD) -G Ninja \
-		-DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE) \
-		-DBUILD_TESTING=$(BUILD_TESTING) \
-		-DDOLRECOMP_ENABLE_LLVM=$(DOLRECOMP_ENABLE_LLVM) $(LLVM_CMAKE_ARG)
-	cmake --build $(DOLRECOMP_BUILD) --target dolrecomp -j$(JOBS)
-
-moderngekko: patches
-	cmake -S $(MODERNGEKKO_DIR) -B $(MODERNGEKKO_BUILD) -G Ninja \
+	$(MSVC_RUN) cmake -S $(DOLRECOMP_DIR) -B $(DOLRECOMP_BUILD) -G Ninja \
 		-DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE) \
 		-DBUILD_TESTING=$(BUILD_TESTING) \
 		-DDOLRECOMP_ENABLE_LLVM=$(DOLRECOMP_ENABLE_LLVM) $(LLVM_CMAKE_ARG) \
+		$(MSVC_CMAKE_FLAGS)
+	$(MSVC_RUN) cmake --build $(DOLRECOMP_BUILD) --target dolrecomp -j$(JOBS)
+
+moderngekko: patches
+	$(MSVC_RUN) cmake -S $(MODERNGEKKO_DIR) -B $(MODERNGEKKO_BUILD) -G Ninja \
+		-DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE) \
+		-DBUILD_TESTING=$(BUILD_TESTING) \
+		-DDOLRECOMP_ENABLE_LLVM=$(DOLRECOMP_ENABLE_LLVM) $(LLVM_CMAKE_ARG) \
+		$(MSVC_CMAKE_FLAGS) \
 		$(MODERNGEKKO_CMAKE_FLAGS)
-	cmake --build $(MODERNGEKKO_BUILD) --target moderngekko-port -j$(JOBS)
+	$(MSVC_RUN) cmake --build $(MODERNGEKKO_BUILD) --target moderngekko-port -j$(JOBS)
 
 tools: dolrecomp moderngekko
 
@@ -136,7 +148,7 @@ verify:
 
 recompile: moderngekko extract
 	@$(PYTHON) scripts/verify_game.py "$(EXTRACTED_DIR)"
-	$(MODERNGEKKO_PORT_BIN) build "$(EXTRACTED_DIR)" \
+	$(MSVC_RUN) $(MODERNGEKKO_PORT_BIN) build "$(EXTRACTED_DIR)" \
 		--backend "$(BACKEND)" --toolchain "$(TOOLCHAIN)" \
 		$(if $(OPT_LEVEL),--opt-level "$(OPT_LEVEL)") \
 		--output "$(MODULES_DIR)"
@@ -144,7 +156,7 @@ recompile: moderngekko extract
 run: moderngekko extract
 	@$(PYTHON) scripts/verify_game.py "$(EXTRACTED_DIR)"
 	@$(PYTHON) scripts/install_input_profile.py
-	$(MODERNGEKKO_PORT_BIN) run "$(EXTRACTED_DIR)" \
+	$(MSVC_RUN) $(MODERNGEKKO_PORT_BIN) run "$(EXTRACTED_DIR)" \
 		--backend "$(BACKEND)" --toolchain "$(TOOLCHAIN)" \
 		$(if $(OPT_LEVEL),--opt-level "$(OPT_LEVEL)") \
 		--output "$(MODULES_DIR)" -- $(RUN_ARGS)

@@ -43,7 +43,7 @@ Xcode command line tools are also required.
 
 ### Windows
 
-Install Visual Studio 2022 (or Build Tools) with the **Desktop development with C++** workload, plus CMake, Ninja, Python 3, Git, and a POSIX shell with GNU Make such as Git Bash or MSYS2. Run `make` commands in **Git Bash** or **MSYS2**, not Command Prompt or PowerShell. On Windows, set `PYTHON=python` if `python3` is not on your `PATH`.
+Install Visual Studio 2022 (or Build Tools) with the **Desktop development with C++** workload, plus CMake, Ninja, Python 3, Git, and a POSIX shell with GNU Make such as Git Bash or MSYS2. Run `make` commands in **Git Bash** or **MSYS2**, not Command Prompt or PowerShell. On Windows, the Makefile loads the Visual Studio x64 MSVC environment automatically, so another compiler such as Clang or GCC on your `PATH` will not be used. Set `PYTHON=python` if `python3` is not on your `PATH`. If an earlier build used a different compiler, run `make clean-tools` before building again.
 
 ## Quick start
 
