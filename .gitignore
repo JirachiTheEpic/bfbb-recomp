@@ -1,0 +1,42 @@
+# Game images and extracted game data. Never commit these.
+iso/
+roms/
+extracted/
+*.iso
+*.gcm
+*.ciso
+*.gcz
+*.rvz
+*.wbfs
+*.wia
+*.nkit.iso
+*.nkit
+*.dol
+*.elf
+*.rel
+
+# Build output and locally generated game modules.
+build/
+generated/
+dist/
+extern/
+database/
+build-*/
+cmake-build-*/
+CMakeUserPresets.json
+.cache/
+*.mgm
+*.mgm.*
+g*_recomp
+g*_recomp.*
+*_recomp.so
+*_recomp.dll
+*_recomp.dylib
+
+# OS files.
+.DS_Store
+Thumbs.db
+
+# Python cache.
+__pycache__/
+*.pyc

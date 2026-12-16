@@ -1,0 +1,76 @@
+diff --git a/tools/moderngekko_port.cpp b/tools/moderngekko_port.cpp
+index af1c2a5..a634fca 100644
+--- a/tools/moderngekko_port.cpp
++++ b/tools/moderngekko_port.cpp
+@@ -229,6 +229,7 @@ struct DolPatch
+ {
+   std::uint32_t address;
+   std::uint32_t value;
++  std::uint32_t width;
+ };
+ 
+ struct DolPatchSet
+@@ -287,15 +288,26 @@ DolPatchSet LoadDefaultDolPatches(const fs::path& path)
+     const std::size_t first = current.find(':');
+     const std::size_t second = current.find(':', first == std::string::npos ? first : first + 1);
+     if (first == std::string::npos || second == std::string::npos ||
+-        current.find(':', second + 1) != std::string::npos ||
+-        current.substr(first + 1, second - first - 1) != "dword")
++        current.find(':', second + 1) != std::string::npos)
+     {
+       patches.error = "unsupported enabled DOL patch line in " + path.string();
+       return patches;
+     }
++    const std::string_view width = std::string_view(current).substr(
++        first + 1, second - first - 1);
+     DolPatch patch{};
++    if (width == "dword")
++      patch.width = 4;
++    else if (width == "byte")
++      patch.width = 1;
++    else
++    {
++      patches.error = "unsupported enabled DOL patch line in " + path.string();
++      return patches;
++    }
+     if (!ParseHex32(std::string_view(current).substr(0, first), &patch.address) ||
+-        !ParseHex32(std::string_view(current).substr(second + 1), &patch.value))
++        !ParseHex32(std::string_view(current).substr(second + 1), &patch.value) ||
++        (patch.width == 1 && patch.value > 0xFFu))
+     {
+       patches.error = "malformed enabled DOL patch line in " + path.string();
+       return patches;
+@@ -306,7 +318,8 @@ DolPatchSet LoadDefaultDolPatches(const fs::path& path)
+   std::ostringstream identity;
+   identity << std::hex << std::setfill('0');
+   for (const DolPatch& patch : patches.entries)
+-    identity << std::setw(8) << patch.address << std::setw(8) << patch.value;
++    identity << std::setw(8) << patch.address << ':' << patch.width << ':'
++             << std::setw(8) << patch.value;
+   std::ostringstream fingerprint;
+   fingerprint << std::hex << std::setfill('0') << std::setw(16) << Fnv1a(identity.str());
+   patches.fingerprint = fingerprint.str();
+@@ -345,17 +358,20 @@ bool PatchDol(const fs::path& input_path, const fs::path& output_path,
+       const std::uint32_t address = ReadBE32(bytes.data() + 0x48 + section_index * 4);
+       const std::uint32_t size = ReadBE32(bytes.data() + 0x90 + section_index * 4);
+       if (patch.address < address ||
+-          static_cast<std::uint64_t>(patch.address) + 4 >
++          static_cast<std::uint64_t>(patch.address) + patch.width >
+               static_cast<std::uint64_t>(address) + size)
+         continue;
+       const std::uint64_t patch_offset =
+           static_cast<std::uint64_t>(offset) + patch.address - address;
+-      if (patch_offset + 4 > bytes.size())
++      if (patch_offset + patch.width > bytes.size())
+       {
+         *error = "DOL patch points outside the file";
+         return false;
+       }
+-      WriteBE32(bytes.data() + patch_offset, patch.value);
++      if (patch.width == 4)
++        WriteBE32(bytes.data() + patch_offset, patch.value);
++      else
++        bytes[patch_offset] = static_cast<std::uint8_t>(patch.value);
+       applied = true;
+       break;
+     }
