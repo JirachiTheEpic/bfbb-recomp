@@ -67,7 +67,7 @@ MODERNGEKKO_CMAKE_FLAGS := \
 .DEFAULT_GOAL := help
 
 .PHONY: help all check submodules patches tools dolrecomp moderngekko \
-	extract verify recompile run llvm llvm-run input-profile \
+	extract verify recompile run llvm llvm-run input-profile launcher \
 	clean clean-extracted clean-tools
 
 help:
@@ -84,6 +84,7 @@ help:
 	@echo "  make recompile ISO=path/to.iso  Build the game module without launching"
 	@echo "  make verify                   Re-check the extracted game files"
 	@echo "  make input-profile            Install the default keyboard profile if missing"
+	@echo "  make launcher                 Build launcher.exe (Windows)"
 	@echo "  make llvm ISO=path/to.iso     Build with the LLVM backend (LLVM 19 or 20)"
 	@echo "  make clean                    Remove build output and extracted game files"
 	@echo ""
@@ -170,6 +171,15 @@ llvm-run: run
 input-profile:
 	@$(PYTHON) scripts/install_input_profile.py \
 		$(if $(filter 1 yes true,$(FORCE_INPUT_PROFILE)),--force)
+
+# --- Windows launcher --------------------------------------------------------
+
+launcher:
+	$(MSVC_RUN) cl -nologo -O2 -W4 -DUNICODE -D_UNICODE \
+		-Fo:launcher.obj -Fe:launcher.exe launcher/launcher.c \
+		user32.lib gdi32.lib comdlg32.lib shell32.lib advapi32.lib \
+		-link -SUBSYSTEM:WINDOWS
+	@rm -f launcher.obj
 
 # --- Cleanup -----------------------------------------------------------------
 

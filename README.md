@@ -78,6 +78,25 @@ make run
 
 The build fails with a clear error if the image is not `GQPE78` or if `sys/main.dol` does not match the required SHA-1.
 
+## Windows launcher
+
+`launcher.exe` in the project folder gives you buttons instead of make commands.
+
+1. Double-click `launcher.exe`.
+2. Click **Select ISO...** and pick your NTSC-U Battle for Bikini Bottom ISO.
+3. Click **Build**. The first build can take several minutes.
+4. Click **Play**.
+
+**Build** saves the finished game in the `Spongebob` folder next to `launcher.exe`:
+
+- `Spongebob\Spongebob.exe` starts the game.
+- `Spongebob\Game.iso` is a copy of the ISO you selected.
+- `Spongebob\` also holds the game module, the runtime, and the needed DLLs.
+
+On the first play, `Spongebob.exe` unpacks `Game.iso` into `Spongebob\Game`. Later plays start at once. You can copy the whole `Spongebob` folder to another place and run `Spongebob.exe` from there.
+
+The launcher uses Git Bash and the tools from the Quick start. To rebuild `launcher.exe` from source, run `make launcher` in Git Bash.
+
 ## What each step does
 
 | Step | Where it goes | What happens |

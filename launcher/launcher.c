@@ -1,0 +1,998 @@
+/*
+ * Battle for Bikini Bottom launcher.
+ *
+ * launcher.exe lets the user pick an ISO, build the game, and play it.
+ * The same binary is copied to Spongebob/Spongebob.exe. In that file name it
+ * unpacks Game.iso on first run and starts moderngekko-run.exe.
+ */
+
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#define WIN32_LEAN_AND_MEAN
+
+#include <windows.h>
+#include <commdlg.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <strsafe.h>
+#include <wchar.h>
+#include <stdlib.h>
+
+#define MAXP 4096
+#define APP_TITLE L"Battle for Bikini Bottom Launcher"
+
+#define IDC_SELECT_ISO 1001
+#define IDC_BUILD 1002
+#define IDC_PLAY 1003
+#define IDC_ISO_PATH 1004
+#define IDC_STATUS 1005
+#define TIMER_BUILD 1
+
+static HINSTANCE g_instance;
+static HWND g_hwnd;
+static HWND g_isoLabel;
+static HWND g_status;
+static HWND g_btnSelect;
+static HWND g_btnBuild;
+static HWND g_btnPlay;
+static HFONT g_fontTitle;
+static HFONT g_fontSubtitle;
+static HFONT g_fontNormal;
+static HFONT g_fontBold;
+static HFONT g_fontSmall;
+static HBRUSH g_bgBrush;
+static COLORREF g_bgColor;
+static int g_dpi = 96;
+static WCHAR g_root[MAXP];
+static WCHAR g_iso[MAXP];
+static WCHAR g_logPath[MAXP];
+static HANDLE g_buildProcess;
+static BOOL g_building;
+static WCHAR g_lastStatus[512];
+
+static int S(int value)
+{
+    return MulDiv(value, g_dpi, 96);
+}
+
+static BOOL FileExists(const WCHAR *path)
+{
+    DWORD attrs = GetFileAttributesW(path);
+    return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static void CopyString(WCHAR *dest, size_t count, const WCHAR *src)
+{
+    if (count == 0)
+        return;
+    wcsncpy(dest, src, count - 1);
+    dest[count - 1] = L'\0';
+}
+
+static void JoinPath(WCHAR *dest, size_t count, const WCHAR *dir, const WCHAR *name)
+{
+    StringCchPrintfW(dest, count, L"%s\\%s", dir, name);
+}
+
+static BOOL GetExecutableDirectory(WCHAR *dir, size_t count)
+{
+    if (GetModuleFileNameW(NULL, dir, (DWORD)count) == 0)
+        return FALSE;
+    WCHAR *slash = wcsrchr(dir, L'\\');
+    if (!slash)
+        slash = wcsrchr(dir, L'/');
+    if (!slash)
+        return FALSE;
+    *slash = L'\0';
+    return TRUE;
+}
+
+static void ShowError(HWND owner, const WCHAR *text)
+{
+    MessageBoxW(owner, text, APP_TITLE, MB_OK | MB_ICONERROR);
+}
+
+static void ShowInfo(HWND owner, const WCHAR *text)
+{
+    MessageBoxW(owner, text, APP_TITLE, MB_OK | MB_ICONINFORMATION);
+}
+
+static void ToForwardSlashes(WCHAR *path)
+{
+    for (; *path; ++path)
+    {
+        if (*path == L'\\')
+            *path = L'/';
+    }
+}
+
+static void AppendShellSingleQuoted(WCHAR *out, size_t outCount, const WCHAR *text)
+{
+    const WCHAR *p;
+    StringCchCatW(out, outCount, L"'");
+    for (p = text; *p; ++p)
+    {
+        if (*p == L'\'')
+        {
+            StringCchCatW(out, outCount, L"'\\''");
+        }
+        else
+        {
+            WCHAR ch[2];
+            ch[0] = *p;
+            ch[1] = L'\0';
+            StringCchCatW(out, outCount, ch);
+        }
+    }
+    StringCchCatW(out, outCount, L"'");
+}
+
+static BOOL DetectGitShell(WCHAR *out, size_t count)
+{
+    static const WCHAR *const env_names[] = {
+        L"ProgramFiles", L"ProgramFiles(x86)", L"ProgramW6432"
+    };
+    WCHAR base[MAXP];
+    WCHAR candidate[MAXP];
+    size_t i;
+
+    for (i = 0; i < sizeof(env_names) / sizeof(env_names[0]); ++i)
+    {
+        if (GetEnvironmentVariableW(env_names[i], base, MAXP) == 0)
+            continue;
+        StringCchPrintfW(candidate, MAXP, L"%s\\Git\\bin\\sh.exe", base);
+        if (FileExists(candidate))
+        {
+            CopyString(out, count, candidate);
+            return TRUE;
+        }
+    }
+
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAXP) > 0)
+    {
+        StringCchPrintfW(candidate, MAXP, L"%s\\Programs\\Git\\bin\\sh.exe", base);
+        if (FileExists(candidate))
+        {
+            CopyString(out, count, candidate);
+            return TRUE;
+        }
+    }
+
+    if (FileExists(L"C:\\Program Files\\Git\\bin\\sh.exe"))
+    {
+        CopyString(out, count, L"C:\\Program Files\\Git\\bin\\sh.exe");
+        return TRUE;
+    }
+    if (FileExists(L"C:\\Program Files (x86)\\Git\\bin\\sh.exe"))
+    {
+        CopyString(out, count, L"C:\\Program Files (x86)\\Git\\bin\\sh.exe");
+        return TRUE;
+    }
+    if (SearchPathW(NULL, L"sh.exe", NULL, (DWORD)count, out, NULL) > 0)
+        return TRUE;
+    return FALSE;
+}
+
+/* Recursively delete a directory tree. Only used on the package Game folder. */
+static void DeleteDirectoryTree(const WCHAR *dir)
+{
+    WCHAR pattern[MAXP];
+    WCHAR child[MAXP];
+    WIN32_FIND_DATAW data;
+    HANDLE find;
+
+    StringCchPrintfW(pattern, MAXP, L"%s\\*", dir);
+    find = FindFirstFileW(pattern, &data);
+    if (find != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0)
+                continue;
+            StringCchPrintfW(child, MAXP, L"%s\\%s", dir, data.cFileName);
+            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            {
+                DeleteDirectoryTree(child);
+            }
+            else
+            {
+                SetFileAttributesW(child, FILE_ATTRIBUTE_NORMAL);
+                DeleteFileW(child);
+            }
+        } while (FindNextFileW(find, &data));
+        FindClose(find);
+    }
+    RemoveDirectoryW(dir);
+}
+
+static BOOL GetIsoStamp(const WCHAR *isoPath, WCHAR *stamp, size_t count)
+{
+    HANDLE file;
+    LARGE_INTEGER size;
+    BY_HANDLE_FILE_INFORMATION info;
+    ULARGE_INTEGER writeTime;
+    BOOL ok = FALSE;
+
+    file = CreateFileW(isoPath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE)
+        return FALSE;
+    if (GetFileSizeEx(file, &size) && GetFileInformationByHandle(file, &info))
+    {
+        writeTime.LowPart = info.ftLastWriteTime.dwLowDateTime;
+        writeTime.HighPart = info.ftLastWriteTime.dwHighDateTime;
+        StringCchPrintfW(stamp, count, L"%llu:%llu",
+                         (unsigned long long)size.QuadPart,
+                         (unsigned long long)writeTime.QuadPart);
+        ok = TRUE;
+    }
+    CloseHandle(file);
+    return ok;
+}
+
+static BOOL StampMatches(const WCHAR *stampFile, const WCHAR *stamp)
+{
+    HANDLE file;
+    WCHAR stored[128];
+    DWORD read = 0;
+    BOOL match = FALSE;
+
+    file = CreateFileW(stampFile, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE)
+        return FALSE;
+    if (GetFileSize(file, NULL) < sizeof(stored) &&
+        ReadFile(file, stored, sizeof(stored) - sizeof(WCHAR), &read, NULL) &&
+        (read % sizeof(WCHAR)) == 0)
+    {
+        stored[read / sizeof(WCHAR)] = L'\0';
+        match = wcscmp(stored, stamp) == 0;
+    }
+    CloseHandle(file);
+    return match;
+}
+
+static void WriteStamp(const WCHAR *stampFile, const WCHAR *stamp)
+{
+    HANDLE file;
+    DWORD written = 0;
+
+    file = CreateFileW(stampFile, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                       FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE)
+        return;
+    WriteFile(file, stamp, (DWORD)(wcslen(stamp) * sizeof(WCHAR)), &written, NULL);
+    CloseHandle(file);
+}
+
+/* Ensure the default keyboard profile exists (same bindings as make run). */
+static void EnsureKeyboardProfile(void)
+{
+    static const char profile[] =
+        "[GCPad1]\r\n"
+        "Device = DInput/0/Keyboard Mouse\r\n"
+        "Buttons/A = `Z`\r\n"
+        "Buttons/B = `X`\r\n"
+        "Buttons/X = `C`\r\n"
+        "Buttons/Y = `V`\r\n"
+        "Buttons/Z = `F`\r\n"
+        "Buttons/Start = `RETURN`\r\n"
+        "Triggers/L = `A`\r\n"
+        "Triggers/R = `S`\r\n"
+        "D-Pad/Up = `UP`\r\n"
+        "D-Pad/Down = `DOWN`\r\n"
+        "D-Pad/Left = `LEFT`\r\n"
+        "D-Pad/Right = `RIGHT`\r\n"
+        "Main Stick/Up = `UP`\r\n"
+        "Main Stick/Down = `DOWN`\r\n"
+        "Main Stick/Left = `LEFT`\r\n"
+        "Main Stick/Right = `RIGHT`\r\n"
+        "Main Stick/Calibration = 100.00\r\n"
+        "C-Stick/Up = `I`\r\n"
+        "C-Stick/Down = `K`\r\n"
+        "C-Stick/Left = `J`\r\n"
+        "C-Stick/Right = `L`\r\n"
+        "C-Stick/Calibration = 100.00\r\n";
+    WCHAR local[MAXP];
+    WCHAR configDir[MAXP];
+    WCHAR iniPath[MAXP];
+    HANDLE file;
+
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAXP) == 0)
+        return;
+    StringCchPrintfW(configDir, MAXP, L"%s\\bfbb-recomp\\Config", local);
+    StringCchPrintfW(iniPath, MAXP, L"%s\\GCPadNew.ini", configDir);
+    if (FileExists(iniPath))
+        return;
+    SHCreateDirectoryExW(NULL, configDir, NULL);
+    file = CreateFileW(iniPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                       FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file != INVALID_HANDLE_VALUE)
+    {
+        DWORD written = 0;
+        WriteFile(file, profile, (DWORD)(sizeof(profile) - 1), &written, NULL);
+        CloseHandle(file);
+    }
+}
+
+/* Run a program with hidden console output written to logPath. */
+static BOOL RunLogged(const WCHAR *application, WCHAR *commandLine,
+                      const WCHAR *workingDir, const WCHAR *logPath,
+                      DWORD *exitCode)
+{
+    SECURITY_ATTRIBUTES sa;
+    HANDLE logFile;
+    HANDLE nulFile;
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    BOOL ok;
+    DWORD code = 1;
+
+    ZeroMemory(&sa, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    logFile = CreateFileW(logPath, GENERIC_WRITE,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                          CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (logFile == INVALID_HANDLE_VALUE)
+        return FALSE;
+
+    nulFile = CreateFileW(L"NUL", GENERIC_READ,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = (nulFile != INVALID_HANDLE_VALUE) ? nulFile : NULL;
+    si.hStdOutput = logFile;
+    si.hStdError = logFile;
+
+    ZeroMemory(&pi, sizeof(pi));
+    ok = CreateProcessW(application, commandLine, NULL, NULL, TRUE,
+                        CREATE_NO_WINDOW, NULL, workingDir, &si, &pi);
+    if (nulFile != INVALID_HANDLE_VALUE)
+        CloseHandle(nulFile);
+
+    if (!ok)
+    {
+        CloseHandle(logFile);
+        return FALSE;
+    }
+    CloseHandle(logFile);
+    CloseHandle(pi.hThread);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    if (exitCode)
+        *exitCode = code;
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Spongebob.exe mode                                                        */
+/* ------------------------------------------------------------------------- */
+
+static int RunGameMode(void)
+{
+    WCHAR dir[MAXP];
+    WCHAR runner[MAXP];
+    WCHAR module[MAXP];
+    WCHAR iso[MAXP];
+    WCHAR gameDir[MAXP];
+    WCHAR dolrecomp[MAXP];
+    WCHAR logPath[MAXP];
+    WCHAR stamp[MAXP];
+    WCHAR stampFile[MAXP];
+    WCHAR mainDol[MAXP];
+    WCHAR command[MAXP * 4];
+    WCHAR message[MAXP];
+    BOOL haveGame = FALSE;
+    DWORD code = 1;
+
+    if (!GetExecutableDirectory(dir, MAXP))
+    {
+        ShowError(NULL, L"Could not find the Spongebob folder.");
+        return 1;
+    }
+
+    JoinPath(runner, MAXP, dir, L"moderngekko-run.exe");
+    JoinPath(module, MAXP, dir, L"gGQPE78_recomp.dll");
+    JoinPath(iso, MAXP, dir, L"Game.iso");
+    JoinPath(gameDir, MAXP, dir, L"Game");
+    JoinPath(dolrecomp, MAXP, dir, L"dolrecomp.exe");
+    JoinPath(logPath, MAXP, dir, L"Spongebob.log");
+    JoinPath(stampFile, MAXP, gameDir, L"iso-stamp.txt");
+    JoinPath(mainDol, MAXP, gameDir, L"sys\\main.dol");
+
+    if (!FileExists(runner) || !FileExists(module))
+    {
+        ShowError(NULL, L"Game files are missing from the Spongebob folder.\n\nBuild again from launcher.exe.");
+        return 1;
+    }
+
+    EnsureKeyboardProfile();
+
+    if (FileExists(iso) && FileExists(mainDol) &&
+        GetIsoStamp(iso, stamp, MAXP) && StampMatches(stampFile, stamp))
+    {
+        haveGame = TRUE;
+    }
+
+    if (!haveGame)
+    {
+        if (!FileExists(iso))
+        {
+            ShowError(NULL, L"Game.iso is missing from the Spongebob folder.\n\nBuild again from launcher.exe.");
+            return 1;
+        }
+        if (!FileExists(dolrecomp))
+        {
+            ShowError(NULL, L"dolrecomp.exe is missing from the Spongebob folder.\n\nBuild again from launcher.exe.");
+            return 1;
+        }
+        if (!GetIsoStamp(iso, stamp, MAXP))
+        {
+            ShowError(NULL, L"Could not read Game.iso.");
+            return 1;
+        }
+        if (MessageBoxW(NULL,
+                        L"Spongebob.exe will unpack the game files from Game.iso.\n\n"
+                        L"This happens once and can take a moment. Click OK to continue.",
+                        APP_TITLE, MB_OKCANCEL | MB_ICONINFORMATION) != IDOK)
+        {
+            return 0;
+        }
+        if (FileExists(mainDol))
+        {
+            WCHAR oldStamp[MAXP];
+            JoinPath(oldStamp, MAXP, gameDir, L"iso-stamp.txt");
+            DeleteFileW(oldStamp);
+        }
+        DeleteDirectoryTree(gameDir);
+
+        StringCchPrintfW(command, MAXP * 4, L"\"%s\" extract --native-only \"%s\" \"%s\"",
+                         dolrecomp, iso, gameDir);
+        if (!RunLogged(dolrecomp, command, dir, logPath, &code) ||
+            code != 0 || !FileExists(mainDol))
+        {
+            StringCchPrintfW(message, MAXP,
+                             L"Could not unpack Game.iso.\n\nThe log is here:\n%s", logPath);
+            ShowError(NULL, message);
+            return 1;
+        }
+        WriteStamp(stampFile, stamp);
+    }
+
+    StringCchPrintfW(command, MAXP * 4, L"\"%s\" --game \"%s\"", runner, gameDir);
+    if (!RunLogged(runner, command, dir, logPath, &code))
+    {
+        ShowError(NULL, L"Could not start moderngekko-run.exe.");
+        return 1;
+    }
+    if (code != 0)
+    {
+        StringCchPrintfW(message, MAXP,
+                         L"The game exited with an error (code %lu).\n\nThe log is here:\n%s",
+                         (unsigned long)code, logPath);
+        ShowError(NULL, message);
+        return 1;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* launcher.exe mode                                                         */
+/* ------------------------------------------------------------------------- */
+
+static void UpdateBuildStatusFromLog(void)
+{
+    WCHAR converted[512];
+    WCHAR status[600];
+    char buffer[4097];
+    DWORD read = 0;
+    LARGE_INTEGER size;
+    LARGE_INTEGER offset;
+    HANDLE file;
+    char *lineStart;
+    char *end;
+    int wideLen;
+
+    file = CreateFileW(g_logPath, GENERIC_READ,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE)
+        return;
+    if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0)
+    {
+        CloseHandle(file);
+        return;
+    }
+    offset.QuadPart = size.QuadPart > 4096 ? size.QuadPart - 4096 : 0;
+    SetFilePointerEx(file, offset, NULL, FILE_BEGIN);
+    if (!ReadFile(file, buffer, sizeof(buffer) - 1, &read, NULL))
+    {
+        CloseHandle(file);
+        return;
+    }
+    CloseHandle(file);
+    buffer[read] = '\0';
+
+    end = buffer + read;
+    while (end > buffer && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' '))
+        --end;
+    *end = '\0';
+    lineStart = end;
+    while (lineStart > buffer && lineStart[-1] != '\n' && lineStart[-1] != '\r')
+        --lineStart;
+    if (*lineStart == '\0')
+        return;
+
+    wideLen = MultiByteToWideChar(CP_UTF8, 0, lineStart, -1, converted, 512);
+    if (wideLen <= 0)
+        wideLen = MultiByteToWideChar(CP_ACP, 0, lineStart, -1, converted, 512);
+    if (wideLen <= 0)
+        return;
+    if (wcslen(converted) > 90)
+        converted[90] = L'\0';
+
+    StringCchPrintfW(status, 600, L"Building: %s", converted);
+    if (wcscmp(status, g_lastStatus) != 0)
+    {
+        CopyString(g_lastStatus, 512, status);
+        SetWindowTextW(g_status, status);
+    }
+}
+
+static void OpenBuildLog(void)
+{
+    WCHAR params[MAXP + 2];
+    StringCchPrintfW(params, MAXP + 2, L"\"%s\"", g_logPath);
+    ShellExecuteW(g_hwnd, L"open", L"notepad.exe", params, NULL, SW_SHOWNORMAL);
+}
+
+static void FinishBuild(DWORD code)
+{
+    WCHAR packageExe[MAXP];
+    WCHAR message[MAXP];
+
+    KillTimer(g_hwnd, TIMER_BUILD);
+    if (g_buildProcess)
+    {
+        CloseHandle(g_buildProcess);
+        g_buildProcess = NULL;
+    }
+    g_building = FALSE;
+    EnableWindow(g_btnSelect, TRUE);
+    EnableWindow(g_btnBuild, TRUE);
+    EnableWindow(g_btnPlay, TRUE);
+
+    JoinPath(packageExe, MAXP, g_root, L"Spongebob\\Spongebob.exe");
+    if (code == 0 && FileExists(packageExe))
+    {
+        SetWindowTextW(g_status, L"Build complete. Click Play to start the game.");
+        StringCchPrintfW(message, MAXP,
+                         L"Build complete.\n\nSpongebob.exe and Game.iso are in:\n%s\\Spongebob\n\n"
+                         L"Click Play to start the game.", g_root);
+        ShowInfo(g_hwnd, message);
+        SetFocus(g_btnPlay);
+    }
+    else
+    {
+        SetWindowTextW(g_status, L"Build failed. See launcher-build.log for details.");
+        StringCchPrintfW(message, MAXP,
+                         L"Build failed (exit code %lu).\n\nBuild log:\n%s\n\n"
+                         L"Do you want to open the log?",
+                         (unsigned long)code, g_logPath);
+        if (MessageBoxW(g_hwnd, message, APP_TITLE, MB_YESNO | MB_ICONERROR) == IDYES)
+            OpenBuildLog();
+    }
+}
+
+static void StartBuild(void)
+{
+    WCHAR shPath[MAXP];
+    WCHAR rootSlash[MAXP];
+    WCHAR isoSlash[MAXP];
+    WCHAR script[MAXP];
+    WCHAR command[32768];
+    SECURITY_ATTRIBUTES sa;
+    HANDLE logFile;
+    HANDLE nulFile;
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    BOOL ok;
+
+    if (g_iso[0] == L'\0' || !FileExists(g_iso))
+    {
+        ShowError(g_hwnd, L"Select your SpongeBob ISO first.");
+        return;
+    }
+    if (!DetectGitShell(shPath, MAXP))
+    {
+        ShowError(g_hwnd, L"Git Bash was not found.\n\nInstall Git for Windows and try again.");
+        return;
+    }
+
+    CopyString(rootSlash, MAXP, g_root);
+    CopyString(isoSlash, MAXP, g_iso);
+    ToForwardSlashes(rootSlash);
+    ToForwardSlashes(isoSlash);
+    StringCchPrintfW(script, MAXP, L"%s/scripts/launcher-build.sh", rootSlash);
+
+    StringCchCopyW(command, 32768, L"\"");
+    StringCchCatW(command, 32768, shPath);
+    StringCchCatW(command, 32768, L"\" -lc \"sh ");
+    AppendShellSingleQuoted(command, 32768, script);
+    StringCchCatW(command, 32768, L" ");
+    AppendShellSingleQuoted(command, 32768, isoSlash);
+    StringCchCatW(command, 32768, L"\"");
+
+    ZeroMemory(&sa, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    logFile = CreateFileW(g_logPath, GENERIC_WRITE,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                          CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (logFile == INVALID_HANDLE_VALUE)
+    {
+        ShowError(g_hwnd, L"Could not create launcher-build.log.");
+        return;
+    }
+    nulFile = CreateFileW(L"NUL", GENERIC_READ,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = (nulFile != INVALID_HANDLE_VALUE) ? nulFile : NULL;
+    si.hStdOutput = logFile;
+    si.hStdError = logFile;
+
+    ZeroMemory(&pi, sizeof(pi));
+    ok = CreateProcessW(shPath, command, NULL, NULL, TRUE,
+                        CREATE_NO_WINDOW, NULL, g_root, &si, &pi);
+    if (nulFile != INVALID_HANDLE_VALUE)
+        CloseHandle(nulFile);
+    CloseHandle(logFile);
+    if (!ok)
+    {
+        ShowError(g_hwnd, L"Could not start Git Bash to run the build.");
+        return;
+    }
+
+    CloseHandle(pi.hThread);
+    g_buildProcess = pi.hProcess;
+    g_building = TRUE;
+    g_lastStatus[0] = L'\0';
+    EnableWindow(g_btnSelect, FALSE);
+    EnableWindow(g_btnBuild, FALSE);
+    EnableWindow(g_btnPlay, FALSE);
+    SetWindowTextW(g_status, L"Building Spongebob.exe. This can take several minutes.");
+    SetTimer(g_hwnd, TIMER_BUILD, 300, NULL);
+}
+
+static BOOL PackageExists(void)
+{
+    WCHAR path[MAXP];
+    JoinPath(path, MAXP, g_root, L"Spongebob\\Spongebob.exe");
+    return FileExists(path);
+}
+
+static void UpdateIsoLabel(void)
+{
+    if (g_iso[0] != L'\0' && FileExists(g_iso))
+        SetWindowTextW(g_isoLabel, g_iso);
+    else
+        SetWindowTextW(g_isoLabel, L"No ISO selected yet.");
+}
+
+static void RefreshReadyStatus(void)
+{
+    if (g_building)
+        return;
+    if (PackageExists())
+        SetWindowTextW(g_status, L"Ready. Click Play to start the game.");
+    else if (g_iso[0] != L'\0' && FileExists(g_iso))
+        SetWindowTextW(g_status, L"ISO selected. Click Build to create Spongebob.exe.");
+    else
+        SetWindowTextW(g_status, L"Select your SpongeBob ISO to begin.");
+}
+
+static void SelectIso(void)
+{
+    OPENFILENAMEW ofn;
+    WCHAR file[MAXP];
+    WCHAR initialDir[MAXP];
+    WCHAR iniPath[MAXP];
+
+    file[0] = L'\0';
+    ZeroMemory(&ofn, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFilter = L"GameCube disc image (*.iso)\0*.iso\0All files (*.*)\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAXP;
+    ofn.lpstrTitle = L"Select your Battle for Bikini Bottom ISO";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+
+    initialDir[0] = L'\0';
+    if (g_iso[0] != L'\0')
+    {
+        WCHAR *slash = wcsrchr(g_iso, L'\\');
+        if (slash)
+        {
+            size_t len = (size_t)(slash - g_iso);
+            if (len < MAXP)
+            {
+                wcsncpy(initialDir, g_iso, len);
+                initialDir[len] = L'\0';
+                ofn.lpstrInitialDir = initialDir;
+            }
+        }
+    }
+
+    if (!GetOpenFileNameW(&ofn))
+        return;
+
+    CopyString(g_iso, MAXP, file);
+    JoinPath(iniPath, MAXP, g_root, L"launcher.ini");
+    WritePrivateProfileStringW(L"launcher", L"iso", g_iso, iniPath);
+    UpdateIsoLabel();
+    SetWindowTextW(g_status, L"ISO selected. Click Build to create Spongebob.exe.");
+}
+
+static void PlayGame(void)
+{
+    WCHAR packageDir[MAXP];
+    WCHAR packageExe[MAXP];
+    HINSTANCE result;
+
+    JoinPath(packageDir, MAXP, g_root, L"Spongebob");
+    JoinPath(packageExe, MAXP, g_root, L"Spongebob\\Spongebob.exe");
+    if (!FileExists(packageExe))
+    {
+        ShowError(g_hwnd, L"There is no Spongebob.exe yet.\n\nSelect your ISO, then click Build first.");
+        return;
+    }
+    result = ShellExecuteW(g_hwnd, L"open", packageExe, NULL, packageDir, SW_SHOWNORMAL);
+    if ((INT_PTR)result <= 32)
+        ShowError(g_hwnd, L"Could not start Spongebob.exe.");
+}
+
+static HWND MakeStatic(HWND parent, const WCHAR *text, int x, int y, int w, int h,
+                       HFONT font, DWORD style)
+{
+    HWND control = CreateWindowExW(0, L"STATIC", text,
+                                   WS_CHILD | WS_VISIBLE | style,
+                                   S(x), S(y), S(w), S(h),
+                                   parent, NULL, g_instance, NULL);
+    SendMessageW(control, WM_SETFONT, (WPARAM)font, TRUE);
+    return control;
+}
+
+static HWND MakeButton(HWND parent, const WCHAR *text, int id, int x, int y, int w, int h,
+                       DWORD style)
+{
+    HWND control = CreateWindowExW(0, L"BUTTON", text,
+                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
+                                   S(x), S(y), S(w), S(h),
+                                   parent, (HMENU)(INT_PTR)id, g_instance, NULL);
+    SendMessageW(control, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
+    return control;
+}
+
+static HFONT MakeFont(int points, int weight, const WCHAR *face)
+{
+    return CreateFontW(-MulDiv(points, g_dpi, 72), 0, 0, 0, weight, FALSE, FALSE, FALSE,
+                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                       CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
+}
+
+static void CreateControls(HWND hwnd)
+{
+    WCHAR iniPath[MAXP];
+
+    g_fontTitle = MakeFont(20, FW_SEMIBOLD, L"Segoe UI");
+    g_fontSubtitle = MakeFont(10, FW_NORMAL, L"Segoe UI");
+    g_fontNormal = MakeFont(10, FW_NORMAL, L"Segoe UI");
+    g_fontBold = MakeFont(10, FW_SEMIBOLD, L"Segoe UI");
+    g_fontSmall = MakeFont(9, FW_NORMAL, L"Segoe UI");
+
+    MakeStatic(hwnd, L"Battle for Bikini Bottom", 28, 22, 604, 36, g_fontTitle, SS_LEFT | SS_SIMPLE);
+    MakeStatic(hwnd, L"Static recompilation launcher", 28, 60, 604, 20, g_fontSubtitle, SS_LEFT | SS_SIMPLE);
+    MakeStatic(hwnd, L"Selected ISO", 28, 104, 604, 20, g_fontBold, SS_LEFT | SS_SIMPLE);
+    g_isoLabel = MakeStatic(hwnd, L"No ISO selected yet.", 28, 128, 604, 46, g_fontNormal, SS_LEFT);
+
+    g_btnSelect = MakeButton(hwnd, L"Select ISO...", IDC_SELECT_ISO, 28, 196, 160, 38, BS_PUSHBUTTON);
+    g_btnBuild = MakeButton(hwnd, L"Build", IDC_BUILD, 200, 196, 150, 38, BS_PUSHBUTTON);
+    g_btnPlay = MakeButton(hwnd, L"Play", IDC_PLAY, 470, 196, 162, 38, BS_DEFPUSHBUTTON);
+
+    g_status = MakeStatic(hwnd, L"Select your SpongeBob ISO to begin.", 28, 254, 604, 22,
+                          g_fontNormal, SS_LEFT | SS_ENDELLIPSIS);
+    MakeStatic(hwnd, L"First build unpacks the disc, builds the game, and saves Spongebob.exe with Game.iso.",
+               28, 282, 604, 20, g_fontSmall, SS_LEFT | SS_SIMPLE);
+
+    JoinPath(iniPath, MAXP, g_root, L"launcher.ini");
+    GetPrivateProfileStringW(L"launcher", L"iso", L"", g_iso, MAXP, iniPath);
+    UpdateIsoLabel();
+    RefreshReadyStatus();
+    SetFocus(g_iso[0] != L'\0' ? g_btnPlay : g_btnSelect);
+}
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    switch (message)
+    {
+    case WM_CREATE:
+        g_hwnd = hwnd;
+        CreateControls(hwnd);
+        return 0;
+
+    case WM_CTLCOLORSTATIC:
+        SetBkMode((HDC)wParam, TRANSPARENT);
+        SetTextColor((HDC)wParam, RGB(32, 36, 44));
+        return (LRESULT)g_bgBrush;
+
+    case WM_COMMAND:
+        if (HIWORD(wParam) == BN_CLICKED)
+        {
+            switch (LOWORD(wParam))
+            {
+            case IDC_SELECT_ISO:
+                SelectIso();
+                break;
+            case IDC_BUILD:
+                StartBuild();
+                break;
+            case IDC_PLAY:
+                PlayGame();
+                break;
+            default:
+                break;
+            }
+        }
+        return 0;
+
+    case WM_TIMER:
+        if (wParam == TIMER_BUILD && g_buildProcess)
+        {
+            DWORD code = STILL_ACTIVE;
+            if (GetExitCodeProcess(g_buildProcess, &code) && code == STILL_ACTIVE)
+                UpdateBuildStatusFromLog();
+            else
+                FinishBuild(code);
+        }
+        return 0;
+
+    case WM_CLOSE:
+        if (g_building)
+        {
+            ShowInfo(hwnd, L"A build is still running.\n\nWait for it to finish, then close the launcher.");
+            return 0;
+        }
+        DestroyWindow(hwnd);
+        return 0;
+
+    case WM_DESTROY:
+        if (g_buildProcess)
+        {
+            CloseHandle(g_buildProcess);
+            g_buildProcess = NULL;
+        }
+        DeleteObject(g_fontTitle);
+        DeleteObject(g_fontSubtitle);
+        DeleteObject(g_fontNormal);
+        DeleteObject(g_fontBold);
+        DeleteObject(g_fontSmall);
+        PostQuitMessage(0);
+        return 0;
+
+    default:
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+    }
+}
+
+static int RunLauncher(HINSTANCE instance)
+{
+    WNDCLASSEXW wc;
+    HDC screen;
+    RECT rc;
+    RECT workArea;
+    WCHAR iniPath[MAXP];
+    int width;
+    int height;
+    int x;
+    int y;
+    HWND hwnd;
+    MSG msg;
+
+    g_instance = instance;
+    screen = GetDC(NULL);
+    if (screen)
+    {
+        g_dpi = GetDeviceCaps(screen, LOGPIXELSX);
+        if (g_dpi <= 0)
+            g_dpi = 96;
+        ReleaseDC(NULL, screen);
+    }
+    g_bgColor = RGB(247, 248, 250);
+    g_bgBrush = CreateSolidBrush(g_bgColor);
+
+    if (!GetExecutableDirectory(g_root, MAXP))
+        return 1;
+    StringCchPrintfW(g_logPath, MAXP, L"%s\\launcher-build.log", g_root);
+    JoinPath(iniPath, MAXP, g_root, L"launcher.ini");
+    GetPrivateProfileStringW(L"launcher", L"iso", L"", g_iso, MAXP, iniPath);
+
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = instance;
+    wc.hIcon = LoadIconW(NULL, IDI_APPLICATION);
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = g_bgBrush;
+    wc.lpszClassName = L"BFBBLauncherWindow";
+    if (!RegisterClassExW(&wc))
+        return 1;
+
+    rc.left = 0;
+    rc.top = 0;
+    rc.right = S(660);
+    rc.bottom = S(320);
+    AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
+    width = rc.right - rc.left;
+    height = rc.bottom - rc.top;
+
+    ZeroMemory(&workArea, sizeof(workArea));
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
+    x = workArea.left + ((workArea.right - workArea.left) - width) / 2;
+    y = workArea.top + ((workArea.bottom - workArea.top) - height) / 2;
+
+    hwnd = CreateWindowExW(0, wc.lpszClassName, APP_TITLE,
+                           WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                           x, y, width, height, NULL, NULL, instance, NULL);
+    if (!hwnd)
+        return 1;
+
+    ShowWindow(hwnd, SW_SHOWNORMAL);
+    UpdateWindow(hwnd);
+
+    while (GetMessageW(&msg, NULL, 0, 0) > 0)
+    {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    DeleteObject(g_bgBrush);
+    return (int)msg.wParam;
+}
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, int show)
+{
+    WCHAR exePath[MAXP];
+    const WCHAR *name;
+
+    (void)previous;
+    (void)commandLine;
+    (void)show;
+
+    if (GetModuleFileNameW(NULL, exePath, MAXP) > 0)
+    {
+        name = wcsrchr(exePath, L'\\');
+        name = name ? name + 1 : exePath;
+        if (_wcsicmp(name, L"Spongebob.exe") == 0)
+            return RunGameMode();
+    }
+    SetProcessDPIAware();
+    return RunLauncher(instance);
+}

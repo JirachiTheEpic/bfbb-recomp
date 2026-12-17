@@ -33,6 +33,14 @@ g*_recomp.*
 *_recomp.dll
 *_recomp.dylib
 
+# Launcher state and packaged game.
+/Spongebob/
+/.Spongebob.staging/
+/launcher.ini
+/launcher-build.log
+/launcher.obj
+/launcher.pdb
+
 # OS files.
 .DS_Store
 Thumbs.db
