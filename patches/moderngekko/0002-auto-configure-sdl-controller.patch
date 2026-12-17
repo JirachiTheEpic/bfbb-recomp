@@ -1,5 +1,5 @@
 diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
-index d6b3569..938f95b 100644
+index d6b3569..b8e1c2a 100644
 --- a/tools/moderngekko_run.cpp
 +++ b/tools/moderngekko_run.cpp
 @@ -7,6 +7,8 @@
@@ -22,7 +22,7 @@ index d6b3569..938f95b 100644
  #include <vector>
  
  #if defined(_WIN32)
-@@ -124,6 +128,266 @@ std::filesystem::path ExecutableDirectory(const char *argv0) {
+@@ -124,6 +128,269 @@ std::filesystem::path ExecutableDirectory(const char *argv0) {
        std::filesystem::weakly_canonical(argv0, ec);
    return ec ? std::filesystem::current_path() : executable.parent_path();
  }
@@ -259,6 +259,9 @@ index d6b3569..938f95b 100644
 +  if (!already_initialized)
 +    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
 +
++  for (const std::string &controller : controllers)
++    std::cout << "controller: detected " << controller << '\n';
++
 +  if (!controllers.empty()) {
 +    bool all_present = existing.find(AUTO_PROFILE_MARKER) != std::string::npos;
 +    for (const std::string &controller : controllers) {
@@ -289,7 +292,7 @@ index d6b3569..938f95b 100644
  } // namespace
  
  int RunMain(int argc, char **argv) {
-@@ -255,6 +519,11 @@ int RunMain(int argc, char **argv) {
+@@ -255,6 +522,11 @@ int RunMain(int argc, char **argv) {
      config.mod_directories.push_back(config.user_directory / "Mods");
    }
  
