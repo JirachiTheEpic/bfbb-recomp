@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # Apply the project's pinned patches to the ModernGekko submodule.
-# Safe to run more than once, including after a patch file changes.
+# Safe to run more than once, including after patch files change or are removed.
 
 set -eu
 
@@ -14,14 +14,10 @@ if [ ! -f "$TARGET/CMakeLists.txt" ]; then
 fi
 
 found=0
-all_applied=1
 for patch in "$PATCH_DIR"/*.patch; do
     [ -f "$patch" ] || continue
     found=1
-    if ! git -C "$TARGET" apply --reverse --check "$patch" >/dev/null 2>&1; then
-        all_applied=0
-        break
-    fi
+    break
 done
 
 if [ "$found" -eq 0 ]; then
@@ -29,14 +25,8 @@ if [ "$found" -eq 0 ]; then
     exit 1
 fi
 
-if [ "$all_applied" -eq 1 ]; then
-    echo "ModernGekko patches are already applied."
-    exit 0
-fi
-
-# A patch file may have changed since the last build, or an older patch set may
-# still be in the working tree. Start from the pinned submodule revision so the
-# current patch set always applies cleanly.
+# Always start from the pinned submodule revision. This removes old or removed
+# patches so the current patch set always gives the same source tree.
 if [ -n "$(git -C "$TARGET" status --porcelain --untracked-files=no)" ]; then
     echo "Restoring lib/ModernGekko to the pinned revision before applying patches."
     git -C "$TARGET" checkout -- .
