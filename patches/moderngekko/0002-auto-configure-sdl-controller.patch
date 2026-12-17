@@ -1,0 +1,219 @@
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index d6b3569..7f0fd7f 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -7,6 +7,8 @@
+ 
+ #include "Common/StringUtil.h"
+ 
++#include <SDL3/SDL.h>
++
+ #include <charconv>
+ #include <chrono>
+ #include <csignal>
+@@ -15,8 +17,10 @@
+ #include <filesystem>
+ #include <fstream>
+ #include <iostream>
++#include <iterator>
+ #include <string>
+ #include <thread>
++#include <unordered_map>
+ #include <vector>
+ 
+ #if defined(_WIN32)
+@@ -124,6 +128,182 @@ std::filesystem::path ExecutableDirectory(const char *argv0) {
+       std::filesystem::weakly_canonical(argv0, ec);
+   return ec ? std::filesystem::current_path() : executable.parent_path();
+ }
++
++#ifdef MODERNGEKKO_GAMECUBE_CONTROLLERS
++std::string ReadTextFile(const std::filesystem::path &path) {
++  std::ifstream file(path, std::ios::binary);
++  if (!file)
++    return {};
++  return std::string(std::istreambuf_iterator<char>(file),
++                     std::istreambuf_iterator<char>());
++}
++
++bool WriteTextFile(const std::filesystem::path &path, std::string_view text) {
++  std::error_code ec;
++  std::filesystem::create_directories(path.parent_path(), ec);
++  if (ec)
++    return false;
++  std::ofstream file(path, std::ios::binary | std::ios::trunc);
++  if (!file)
++    return false;
++  file.write(text.data(), static_cast<std::streamsize>(text.size()));
++  return static_cast<bool>(file);
++}
++
++const char *DefaultKeyboardProfile() {
++#if defined(_WIN32)
++  return "[GCPad1]\n"
++         "Device = DInput/0/Keyboard Mouse\n"
++         "Buttons/A = `Z`\n"
++         "Buttons/B = `X`\n"
++         "Buttons/X = `C`\n"
++         "Buttons/Y = `V`\n"
++         "Buttons/Z = `F`\n"
++         "Buttons/Start = `RETURN`\n"
++         "Triggers/L = `A`\n"
++         "Triggers/R = `S`\n"
++         "D-Pad/Up = `UP`\n"
++         "D-Pad/Down = `DOWN`\n"
++         "D-Pad/Left = `LEFT`\n"
++         "D-Pad/Right = `RIGHT`\n"
++         "Main Stick/Up = `UP`\n"
++         "Main Stick/Down = `DOWN`\n"
++         "Main Stick/Left = `LEFT`\n"
++         "Main Stick/Right = `RIGHT`\n"
++         "Main Stick/Calibration = 100.00\n"
++         "C-Stick/Up = `I`\n"
++         "C-Stick/Down = `K`\n"
++         "C-Stick/Left = `J`\n"
++         "C-Stick/Right = `L`\n"
++         "C-Stick/Calibration = 100.00\n";
++#elif defined(__APPLE__)
++  return "[GCPad1]\n"
++         "Device = Quartz/0/Keyboard & Mouse\n"
++         "Buttons/A = `Z`\n"
++         "Buttons/B = `X`\n"
++         "Buttons/X = `C`\n"
++         "Buttons/Y = `V`\n"
++         "Buttons/Z = `F`\n"
++         "Buttons/Start = `Return`\n"
++         "Triggers/L = `A`\n"
++         "Triggers/R = `S`\n"
++         "D-Pad/Up = `Up Arrow`\n"
++         "D-Pad/Down = `Down Arrow`\n"
++         "D-Pad/Left = `Left Arrow`\n"
++         "D-Pad/Right = `Right Arrow`\n"
++         "Main Stick/Up = `Up Arrow`\n"
++         "Main Stick/Down = `Down Arrow`\n"
++         "Main Stick/Left = `Left Arrow`\n"
++         "Main Stick/Right = `Right Arrow`\n"
++         "Main Stick/Calibration = 100.00\n"
++         "C-Stick/Up = `I`\n"
++         "C-Stick/Down = `K`\n"
++         "C-Stick/Left = `J`\n"
++         "C-Stick/Right = `L`\n"
++         "C-Stick/Calibration = 100.00\n";
++#else
++  return "[GCPad1]\n"
++         "Device = XInput2/0/Virtual core pointer\n"
++         "Buttons/A = `Z`\n"
++         "Buttons/B = `X`\n"
++         "Buttons/X = `C`\n"
++         "Buttons/Y = `V`\n"
++         "Buttons/Z = `F`\n"
++         "Buttons/Start = `Return`\n"
++         "Triggers/L = `A`\n"
++         "Triggers/R = `S`\n"
++         "D-Pad/Up = `Up`\n"
++         "D-Pad/Down = `Down`\n"
++         "D-Pad/Left = `Left`\n"
++         "D-Pad/Right = `Right`\n"
++         "Main Stick/Up = `Up`\n"
++         "Main Stick/Down = `Down`\n"
++         "Main Stick/Left = `Left`\n"
++         "Main Stick/Right = `Right`\n"
++         "Main Stick/Calibration = 100.00\n"
++         "C-Stick/Up = `I`\n"
++         "C-Stick/Down = `K`\n"
++         "C-Stick/Left = `J`\n"
++         "C-Stick/Right = `L`\n"
++         "C-Stick/Calibration = 100.00\n";
++#endif
++}
++
++// Map every connected SDL gamepad to a GameCube port. When the last gamepad is
++// unplugged, restore the keyboard profile that was active before.
++void AutoConfigureController(const std::filesystem::path &user_directory) {
++  if (const char *value = std::getenv("MODERNGEKKO_AUTO_CONTROLLER");
++      value && *value == '0')
++    return;
++
++  const bool already_initialized = SDL_WasInit(SDL_INIT_GAMEPAD) != 0;
++  if (!already_initialized && !SDL_InitSubSystem(SDL_INIT_GAMEPAD))
++    return;
++
++  std::vector<std::string> controllers;
++  int count = 0;
++  if (SDL_JoystickID *joystick_ids = SDL_GetJoysticks(&count)) {
++    std::unordered_map<std::string, int> device_ids;
++    for (int i = 0; i < count && controllers.size() < 4; ++i) {
++      const SDL_JoystickID joystick_id = joystick_ids[i];
++      const bool gamepad = SDL_IsGamepad(joystick_id);
++      const char *name_value =
++          gamepad ? SDL_GetGamepadNameForID(joystick_id)
++                  : SDL_GetJoystickNameForID(joystick_id);
++      const std::string name =
++          name_value && *name_value ? name_value : "Unknown Controller";
++      const int device_id = device_ids[name]++;
++      if (!gamepad)
++        continue;
++      controllers.push_back("SDL/" + std::to_string(device_id) + "/" + name);
++    }
++    SDL_free(joystick_ids);
++  }
++  if (!already_initialized)
++    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
++
++  const std::filesystem::path config_dir = user_directory / "Config";
++  const std::filesystem::path profile_path = config_dir / "GCPadNew.ini";
++  const std::filesystem::path keyboard_backup_path =
++      config_dir / "GCPadNew.keyboard.ini";
++  const std::string existing = ReadTextFile(profile_path);
++  const bool has_sdl_device = existing.find("Device = SDL/") != std::string::npos;
++
++  if (!controllers.empty()) {
++    bool all_present = true;
++    for (const std::string &controller : controllers) {
++      if (existing.find("Device = " + controller) == std::string::npos) {
++        all_present = false;
++        break;
++      }
++    }
++    if (all_present)
++      return;
++
++    if (!existing.empty() && !has_sdl_device)
++      WriteTextFile(keyboard_backup_path, existing);
++
++    std::string message;
++    if (moderngekko::frontend::GenerateControllerConfig(
++            user_directory, controllers, &message)) {
++      std::cout << "controller: " << message << " automatically\n";
++    } else {
++      std::cerr << "controller: " << message << '\n';
++    }
++    return;
++  }
++
++  if (!has_sdl_device)
++    return;
++
++  const std::string backup = ReadTextFile(keyboard_backup_path);
++  if (!backup.empty() && WriteTextFile(profile_path, backup)) {
++    std::cout << "controller: no gamepad found, restored keyboard profile\n";
++  } else if (WriteTextFile(profile_path, DefaultKeyboardProfile())) {
++    std::cout << "controller: no gamepad found, installed keyboard profile\n";
++  }
++}
++#endif
+ } // namespace
+ 
+ int RunMain(int argc, char **argv) {
+@@ -255,6 +435,11 @@ int RunMain(int argc, char **argv) {
+     config.mod_directories.push_back(config.user_directory / "Mods");
+   }
+ 
++#ifdef MODERNGEKKO_GAMECUBE_CONTROLLERS
++  if (!netplay_role)
++    AutoConfigureController(config.user_directory);
++#endif
++
+   if (!netplay_role && !frontend_config.controller.empty()) {
+     std::string controller_message;
+     if (!moderngekko::frontend::EnsureControllerConfig(

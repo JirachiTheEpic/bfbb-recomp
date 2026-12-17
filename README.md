@@ -14,7 +14,7 @@ The project uses [DolRecomp](https://github.com/ExpansionPak/DolRecomp) for stat
 
 ## Status
 
-The project sets up the complete local pipeline: build the tools, extract the NTSC-U disc, verify the exact game build, recompile `main.dol`, compile the native module, and launch the game. It includes the game's default EFB copy fix, higher-resolution shadow fix, and a default keyboard profile.
+The project sets up the complete local pipeline: build the tools, extract the NTSC-U disc, verify the exact game build, recompile `main.dol`, compile the native module, and launch the game. It includes the game's default EFB copy fix, higher-resolution shadow fix, a default keyboard profile, automatic 16:9 widescreen, automatic controller setup, and a fast 60 FPS runtime mode.
 
 This is an early recompilation project. Expect scene-specific compatibility issues. The pipeline is set up so that game-specific fixes can be added as they are found. If a scene fails, keep the console output when reporting the problem.
 
@@ -95,6 +95,8 @@ The build fails with a clear error if the image is not `GQPE78` or if `sys/main.
 
 On the first play, `Spongebob.exe` unpacks `Game.iso` into `Spongebob\Game`. Later plays start at once. You can copy the whole `Spongebob` folder to another place and run `Spongebob.exe` from there.
 
+`Spongebob.exe` runs the game in 16:9 widescreen, sets up a connected controller automatically, and uses the fast runtime core for 60 FPS by default. The build still compiles and packages the static recompiled game module.
+
 The launcher uses Git Bash and the tools from the Quick start. To rebuild `launcher.exe` from source, run `make launcher` in Git Bash.
 
 ## What each step does
@@ -146,11 +148,20 @@ The LLVM backend needs LLVM development files for version 19 or 20:
 make llvm-run ISO=iso/bfbb.iso LLVM_DIR=/usr/lib/llvm-19/lib/cmake/llvm
 ```
 
+## Performance
+
+The static recompiled module is CPU-limited in this game (about 20 to 30 FPS). `Spongebob.exe` therefore sets `MODERNGEKKO_STATICRECOMP=0` before it starts the game. This selects the fast Dolphin JIT core that is built into ModernGekko, which avoids the CPU limit of the static module and can run at 60 FPS. The static module is still built and packaged.
+
+- Set `MODERNGEKKO_STATICRECOMP=1` in your environment before you start `Spongebob.exe` to use the static recompiled core.
+- Set `MODERNGEKKO_CACHE_AFFINITY=1` to pin the runtime to the cores with the largest shared cache. This can help some CPUs.
+
 ## Controls
 
 ModernGekko has no in-game controller setup screen. It reads bindings from `GCPadNew.ini` in the user folder.
 
-`make run` installs a keyboard profile for player 1 if `GCPadNew.ini` does not exist yet:
+**Controller:** Before you start the game, connect an SDL-compatible controller (Xbox, PlayStation, Switch, and most USB or Bluetooth gamepads). On every launch the runner finds connected controllers and maps up to four gamepads to GameCube ports 1 to 4. It restores your keyboard profile when no gamepad is connected. To turn off automatic setup, set `MODERNGEKKO_AUTO_CONTROLLER=0`.
+
+**Keyboard:** `Spongebob.exe` and `make run` install a keyboard profile for player 1 if `GCPadNew.ini` does not exist yet:
 
 | Key | GameCube control |
 | --- | --- |
@@ -163,7 +174,7 @@ ModernGekko has no in-game controller setup screen. It reads bindings from `GCPa
 
 To replace the profile, run `make input-profile FORCE_INPUT_PROFILE=1`.
 
-To use a real controller, edit `GCPadNew.ini`. ModernGekko uses SDL device names such as `SDL/0/Your Controller Name` and the standard Dolphin GameCube bindings. The profile is stored here:
+The profile is stored here:
 
 - **Linux:** `${XDG_DATA_HOME:-~/.local/share}/bfbb-recomp/Config/GCPadNew.ini`
 - **macOS:** `~/.local/share/bfbb-recomp/Config/GCPadNew.ini`
@@ -174,7 +185,9 @@ To use a real controller, edit `GCPadNew.ini`. ModernGekko uses SDL device names
 The NTSC-U release needs a few settings that are included in this project:
 
 - [config/GQPE78.ini](config/GQPE78.ini) sets `CPUThread = False`, enables `VertexRounding`, and enables the `EFB Copy Fix`. The EFB fix prevents broken copies at resolutions above 1x, and vertex rounding fixes the shadows at those resolutions.
+- [config/GQPE78.ini](config/GQPE78.ini) also sets `AspectRatio = 1` (Force 16:9) and `wideScreenHack = True`, and enables the NTSC-U `16:9 Widescreen` Gecko code. The Widescreen Hack widens the 3D view without stretching it; the game HUD keeps its normal shape. The Gecko code fixes clipping at the edges of the wider view.
 - [patches/moderngekko/0001-support-byte-dol-patches.patch](patches/moderngekko/0001-support-byte-dol-patches.patch) adds `byte` patch support to `moderngekko-port`. Battle for Bikini Bottom's default `GQPE78.ini` uses `0x803CD04C:byte:0x00000000` for the EFB fix, which the pinned upstream tool rejects. `make moderngekko` applies this patch to `lib/ModernGekko` automatically, once.
+- [patches/moderngekko/0002-auto-configure-sdl-controller.patch](patches/moderngekko/0002-auto-configure-sdl-controller.patch) makes `moderngekko-run` find connected SDL gamepads and write a GameCube controller profile on launch. It keeps a copy of the keyboard profile and restores it when no gamepad is connected.
 
 The upstream revisions are pinned as Git submodule commits. If `scripts/apply-patches.sh` reports a conflict, the `lib/ModernGekko` checkout is not at the pinned revision or has local changes.
 
