@@ -157,6 +157,8 @@ The static recompiled module is CPU-limited in this game (about 20 to 30 FPS). `
 
 ## Controls
 
+Click **Controls...** in `launcher.exe` or `Spongebob.exe` to set up Player 1 keyboard and controller controls. When you start `Spongebob.exe` directly, it shows a small menu with **Play** and **Controls...**. The setup window detects connected gamepads and lets you click any GameCube control, then press a key or a controller button. Press **Save and Close** to write the bindings to `GCPadNew.ini` in the user folder. Keyboard and controller bindings work at the same time.
+
 ModernGekko has no in-game controller setup screen. It reads bindings from `GCPadNew.ini` in the user folder.
 
 `Spongebob.exe` and `make run` install a keyboard profile for player 1 if `GCPadNew.ini` does not exist yet:
@@ -172,7 +174,7 @@ ModernGekko has no in-game controller setup screen. It reads bindings from `GCPa
 
 To replace the profile, run `make input-profile FORCE_INPUT_PROFILE=1`.
 
-To use a real controller, edit `GCPadNew.ini`. ModernGekko uses SDL device names such as `SDL/0/Your Controller Name` and the standard Dolphin GameCube bindings. The profile is stored here:
+To use a real controller without the Controls window, edit `GCPadNew.ini`. ModernGekko uses SDL device names such as `SDL/0/Your Controller Name` and the standard Dolphin GameCube bindings. The profile is stored here:
 
 - **Linux:** `${XDG_DATA_HOME:-~/.local/share}/bfbb-recomp/Config/GCPadNew.ini`
 - **macOS:** `~/.local/share/bfbb-recomp/Config/GCPadNew.ini`

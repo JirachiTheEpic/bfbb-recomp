@@ -1,0 +1,752 @@
+diff --git a/tools/moderngekko_run.cpp b/tools/moderngekko_run.cpp
+index d6b3569..7011e56 100644
+--- a/tools/moderngekko_run.cpp
++++ b/tools/moderngekko_run.cpp
+@@ -48,6 +48,7 @@ void Usage() {
+                "       [--graphics <backend>] [--audio <backend>]\n"
+                "       [--mods <directory>] [--no-mods]\n"
+                "       [--wayland] [-X11] [--headless] [--allow-interpreter]\n"
++               "       [--configure-controls]\n"
+                "       [--netplay-host | --netplay-join <host>] "
+                "[--netplay-port <port>]\n"
+                "       [--nickname <name>] [--buffer <auto|1-20>] "
+@@ -126,6 +127,713 @@ std::filesystem::path ExecutableDirectory(const char *argv0) {
+ }
+ } // namespace
+ 
++#include <SDL3/SDL.h>
++#include <imgui.h>
++#include <imgui_impl_sdl3.h>
++#include <imgui_impl_sdlrenderer3.h>
++
++#include <array>
++#include <cfloat>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <string>
++#include <string_view>
++#include <unordered_map>
++#include <vector>
++
++namespace moderngekko::controls_editor {
++namespace fs = std::filesystem;
++
++struct BindingRow {
++  const char *setting;
++  const char *label;
++  const char *keyboard_default;
++  const char *controller_default;
++};
++
++inline constexpr std::array<BindingRow, 20> kRows = {{
++    {"Buttons/A", "A", "Z", "Button S"},
++    {"Buttons/B", "B", "X", "Button E"},
++    {"Buttons/X", "X", "C", "Button W"},
++    {"Buttons/Y", "Y", "V", "Button N"},
++    {"Buttons/Z", "Z", "F", "Shoulder R"},
++    {"Buttons/Start", "Start", "RETURN", "Start"},
++    {"D-Pad/Up", "D-Pad Up", "UP", "Pad N"},
++    {"D-Pad/Down", "D-Pad Down", "DOWN", "Pad S"},
++    {"D-Pad/Left", "D-Pad Left", "LEFT", "Pad W"},
++    {"D-Pad/Right", "D-Pad Right", "RIGHT", "Pad E"},
++    {"Main Stick/Up", "Main Stick Up", "UP", "Left Y+"},
++    {"Main Stick/Down", "Main Stick Down", "DOWN", "Left Y-"},
++    {"Main Stick/Left", "Main Stick Left", "LEFT", "Left X-"},
++    {"Main Stick/Right", "Main Stick Right", "RIGHT", "Left X+"},
++    {"C-Stick/Up", "C-Stick Up", "I", "Right Y+"},
++    {"C-Stick/Down", "C-Stick Down", "K", "Right Y-"},
++    {"C-Stick/Left", "C-Stick Left", "J", "Right X-"},
++    {"C-Stick/Right", "C-Stick Right", "L", "Right X+"},
++    {"Triggers/L", "L Trigger", "A", "Trigger L"},
++    {"Triggers/R", "R Trigger", "S", "Trigger R"},
++}};
++
++inline const char *KeyboardDevice() {
++#if defined(_WIN32)
++  return "DInput/0/Keyboard Mouse";
++#elif defined(__APPLE__)
++  return "Quartz/0/Keyboard & Mouse";
++#else
++  return "XInput2/0/Virtual core pointer";
++#endif
++}
++
++inline const char *KeyboardKeyName(SDL_Scancode scancode) {
++  static constexpr const char *letters[] = {
++      "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
++      "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z"};
++  static constexpr const char *digits[] = {"1", "2", "3", "4", "5",
++                                           "6", "7", "8", "9", "0"};
++  static constexpr const char *function_keys[] = {
++      "F1", "F2", "F3", "F4", "F5", "F6",  "F7",
++      "F8", "F9", "F10", "F11", "F12", "F13", "F14", "F15"};
++  if (scancode >= SDL_SCANCODE_A && scancode <= SDL_SCANCODE_Z)
++    return letters[scancode - SDL_SCANCODE_A];
++  if (scancode >= SDL_SCANCODE_1 && scancode <= SDL_SCANCODE_9)
++    return digits[scancode - SDL_SCANCODE_1];
++  if (scancode == SDL_SCANCODE_0)
++    return "0";
++  if (scancode >= SDL_SCANCODE_F1 && scancode <= SDL_SCANCODE_F15)
++    return function_keys[scancode - SDL_SCANCODE_F1];
++  if (scancode >= SDL_SCANCODE_KP_1 && scancode <= SDL_SCANCODE_KP_9) {
++    static constexpr const char *numpad[] = {"NUMPAD1", "NUMPAD2", "NUMPAD3",
++                                             "NUMPAD4", "NUMPAD5", "NUMPAD6",
++                                             "NUMPAD7", "NUMPAD8", "NUMPAD9"};
++    return numpad[scancode - SDL_SCANCODE_KP_1];
++  }
++  switch (scancode) {
++  case SDL_SCANCODE_RETURN:
++    return "RETURN";
++  case SDL_SCANCODE_KP_ENTER:
++    return "NUMPADENTER";
++  case SDL_SCANCODE_BACKSPACE:
++    return "BACK";
++  case SDL_SCANCODE_TAB:
++    return "TAB";
++  case SDL_SCANCODE_SPACE:
++    return "SPACE";
++  case SDL_SCANCODE_MINUS:
++    return "MINUS";
++  case SDL_SCANCODE_EQUALS:
++    return "EQUALS";
++  case SDL_SCANCODE_LEFTBRACKET:
++    return "LBRACKET";
++  case SDL_SCANCODE_RIGHTBRACKET:
++    return "RBRACKET";
++  case SDL_SCANCODE_BACKSLASH:
++    return "BACKSLASH";
++  case SDL_SCANCODE_SEMICOLON:
++    return "SEMICOLON";
++  case SDL_SCANCODE_APOSTROPHE:
++    return "APOSTROPHE";
++  case SDL_SCANCODE_GRAVE:
++    return "GRAVE";
++  case SDL_SCANCODE_COMMA:
++    return "COMMA";
++  case SDL_SCANCODE_PERIOD:
++    return "PERIOD";
++  case SDL_SCANCODE_SLASH:
++    return "SLASH";
++  case SDL_SCANCODE_CAPSLOCK:
++    return "CAPITAL";
++  case SDL_SCANCODE_INSERT:
++    return "INSERT";
++  case SDL_SCANCODE_DELETE:
++    return "DELETE";
++  case SDL_SCANCODE_HOME:
++    return "HOME";
++  case SDL_SCANCODE_END:
++    return "END";
++  case SDL_SCANCODE_PAGEUP:
++    return "PRIOR";
++  case SDL_SCANCODE_PAGEDOWN:
++    return "NEXT";
++  case SDL_SCANCODE_UP:
++    return "UP";
++  case SDL_SCANCODE_DOWN:
++    return "DOWN";
++  case SDL_SCANCODE_LEFT:
++    return "LEFT";
++  case SDL_SCANCODE_RIGHT:
++    return "RIGHT";
++  case SDL_SCANCODE_LSHIFT:
++    return "LSHIFT";
++  case SDL_SCANCODE_RSHIFT:
++    return "RSHIFT";
++  case SDL_SCANCODE_LCTRL:
++    return "LCONTROL";
++  case SDL_SCANCODE_RCTRL:
++    return "RCONTROL";
++  case SDL_SCANCODE_LALT:
++    return "LMENU";
++  case SDL_SCANCODE_RALT:
++    return "RMENU";
++  case SDL_SCANCODE_KP_0:
++    return "NUMPAD0";
++  default:
++    return nullptr;
++  }
++}
++
++// Canonical Dolphin SDL control names. The order matches SDL_GamepadButton.
++inline constexpr std::array<const char *, 21> kPadButtonNames = {
++    "Button S",   "Button E", "Button W",  "Button N",   "Back",
++    "Guide",      "Start",    "Thumb L",   "Thumb R",    "Shoulder L",
++    "Shoulder R", "Pad N",    "Pad S",     "Pad W",      "Pad E",
++    "Misc 1",     "Paddle 1", "Paddle 2",  "Paddle 3",   "Paddle 4",
++    "Touchpad"};
++
++inline std::string PadDisplayName(const std::string &name) {
++  if (name == "Button S")
++    return "A / Cross";
++  if (name == "Button E")
++    return "B / Circle";
++  if (name == "Button W")
++    return "X / Square";
++  if (name == "Button N")
++    return "Y / Triangle";
++  if (name == "Shoulder L")
++    return "LB / L1";
++  if (name == "Shoulder R")
++    return "RB / R1";
++  if (name == "Trigger L")
++    return "LT / L2";
++  if (name == "Trigger R")
++    return "RT / R2";
++  if (name == "Thumb L")
++    return "L3";
++  if (name == "Thumb R")
++    return "R3";
++  if (name == "Pad N")
++    return "D-Pad Up";
++  if (name == "Pad S")
++    return "D-Pad Down";
++  if (name == "Pad W")
++    return "D-Pad Left";
++  if (name == "Pad E")
++    return "D-Pad Right";
++  if (name == "Left X+")
++    return "Left Stick Right";
++  if (name == "Left X-")
++    return "Left Stick Left";
++  if (name == "Left Y+")
++    return "Left Stick Up";
++  if (name == "Left Y-")
++    return "Left Stick Down";
++  if (name == "Right X+")
++    return "Right Stick Right";
++  if (name == "Right X-")
++    return "Right Stick Left";
++  if (name == "Right Y+")
++    return "Right Stick Up";
++  if (name == "Right Y-")
++    return "Right Stick Down";
++  return name;
++}
++
++inline std::string KeyboardDisplayName(const std::string &name) {
++  if (name == "UP")
++    return "Up Arrow";
++  if (name == "DOWN")
++    return "Down Arrow";
++  if (name == "LEFT")
++    return "Left Arrow";
++  if (name == "RIGHT")
++    return "Right Arrow";
++  if (name == "RETURN")
++    return "Enter";
++  if (name == "BACK")
++    return "Backspace";
++  if (name == "ESCAPE")
++    return "Escape";
++  if (name == "SPACE")
++    return "Space";
++  if (name == "TAB")
++    return "Tab";
++  return name;
++}
++
++inline bool PadBindingFromEvent(const SDL_Event &event, SDL_JoystickID pad_id,
++                                std::string *binding) {
++  constexpr int kThreshold = 20000;
++  if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
++    if (event.gbutton.which != pad_id || !event.gbutton.down)
++      return false;
++    const int button = event.gbutton.button;
++    if (button < 0 || button >= static_cast<int>(kPadButtonNames.size()))
++      return false;
++    *binding = kPadButtonNames[button];
++    return true;
++  }
++  if (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
++    if (event.gaxis.which != pad_id)
++      return false;
++    const int value = event.gaxis.value;
++    switch (event.gaxis.axis) {
++    case SDL_GAMEPAD_AXIS_LEFT_TRIGGER:
++      if (value > kThreshold) {
++        *binding = "Trigger L";
++        return true;
++      }
++      break;
++    case SDL_GAMEPAD_AXIS_RIGHT_TRIGGER:
++      if (value > kThreshold) {
++        *binding = "Trigger R";
++        return true;
++      }
++      break;
++    case SDL_GAMEPAD_AXIS_LEFTX:
++      if (value > kThreshold) {
++        *binding = "Left X+";
++        return true;
++      }
++      if (value < -kThreshold) {
++        *binding = "Left X-";
++        return true;
++      }
++      break;
++    case SDL_GAMEPAD_AXIS_LEFTY:
++      if (value > kThreshold) {
++        *binding = "Left Y-";
++        return true;
++      }
++      if (value < -kThreshold) {
++        *binding = "Left Y+";
++        return true;
++      }
++      break;
++    case SDL_GAMEPAD_AXIS_RIGHTX:
++      if (value > kThreshold) {
++        *binding = "Right X+";
++        return true;
++      }
++      if (value < -kThreshold) {
++        *binding = "Right X-";
++        return true;
++      }
++      break;
++    case SDL_GAMEPAD_AXIS_RIGHTY:
++      if (value > kThreshold) {
++        *binding = "Right Y-";
++        return true;
++      }
++      if (value < -kThreshold) {
++        *binding = "Right Y+";
++        return true;
++      }
++      break;
++    default:
++      break;
++    }
++  }
++  return false;
++}
++
++struct ControllerOption {
++  SDL_JoystickID id = 0;
++  std::string name;
++  std::string device;
++};
++
++inline std::vector<ControllerOption> EnumerateControllers() {
++  std::vector<ControllerOption> result;
++  int count = 0;
++  SDL_JoystickID *ids = SDL_GetJoysticks(&count);
++  if (!ids)
++    return result;
++  std::unordered_map<std::string, int> name_counts;
++  for (int i = 0; i < count; ++i) {
++    if (!SDL_IsGamepad(ids[i]))
++      continue;
++    const char *raw_name = SDL_GetGamepadNameForID(ids[i]);
++    const std::string name = (raw_name && *raw_name) ? raw_name : "Controller";
++    const int index = name_counts[name]++;
++    ControllerOption option;
++    option.id = ids[i];
++    option.name = name;
++    option.device = "SDL/" + std::to_string(index) + "/" + name;
++    result.push_back(std::move(option));
++  }
++  SDL_free(ids);
++  return result;
++}
++
++inline std::string CombinedExpression(const std::string &keyboard,
++                                      const std::string &pad_device,
++                                      const std::string &controller,
++                                      bool use_controller) {
++  std::string expression;
++  if (!keyboard.empty())
++    expression = "`" + std::string(KeyboardDevice()) + ":" + keyboard + "`";
++  if (use_controller && !controller.empty()) {
++    if (!expression.empty())
++      expression += " | ";
++    expression += "`" + pad_device + ":" + controller + "`";
++  }
++  return expression;
++}
++
++inline bool SaveProfile(const fs::path &user_directory,
++                        const std::string &pad_device,
++                        const std::array<std::string, kRows.size()> &keyboard,
++                        const std::array<std::string, kRows.size()> &controller,
++                        bool use_controller, std::string *error) {
++  if (use_controller &&
++      (pad_device.empty() ||
++       pad_device.find_first_of("`:\r\n") != std::string::npos)) {
++    if (error)
++      *error = "The controller name has characters that the profile cannot use.";
++    return false;
++  }
++
++  const fs::path config_dir = user_directory / "Config";
++  const fs::path profile_path = config_dir / "GCPadNew.ini";
++  std::error_code ec;
++  fs::create_directories(config_dir, ec);
++  if (ec) {
++    if (error)
++      *error = "Can not create the Config folder: " + ec.message();
++    return false;
++  }
++  std::ofstream output(profile_path, std::ios::binary | std::ios::trunc);
++  if (!output) {
++    if (error)
++      *error = "Can not write " + profile_path.string();
++    return false;
++  }
++  output << "# Saved with the Battle for Bikini Bottom controls setup\n";
++  output << "[GCPad1]\n";
++  output << "Device = " << KeyboardDevice() << "\n";
++  std::string left_trigger;
++  std::string right_trigger;
++  for (std::size_t i = 0; i < kRows.size(); ++i) {
++    const std::string expression = CombinedExpression(
++        keyboard[i], pad_device, controller[i], use_controller);
++    if (expression.empty()) {
++      if (error)
++        *error = "A control has no binding. Click Reset Defaults and try again.";
++      return false;
++    }
++    output << kRows[i].setting << " = " << expression << "\n";
++    if (std::string_view(kRows[i].setting) == "Triggers/L")
++      left_trigger = expression;
++    else if (std::string_view(kRows[i].setting) == "Triggers/R")
++      right_trigger = expression;
++  }
++  output << "Main Stick/Calibration = 100.00\n";
++  output << "C-Stick/Calibration = 100.00\n";
++  output << "Triggers/L-Analog = " << left_trigger << "\n";
++  output << "Triggers/R-Analog = " << right_trigger << "\n";
++  output << "Options/Always Connected = True\n";
++  if (!output) {
++    if (error)
++      *error = "Can not write " + profile_path.string();
++    return false;
++  }
++  return true;
++}
++
++inline int RunControlsEditor(const fs::path &user_directory) {
++#ifndef MODERNGEKKO_GAMECUBE_CONTROLLERS
++  (void)user_directory;
++  std::cerr << "controls setup is only available for GameCube builds\n";
++  return 2;
++#else
++  if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
++    std::cerr << "SDL init failed: " << SDL_GetError() << "\n";
++    return 1;
++  }
++  const float scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
++  SDL_Window *window = SDL_CreateWindow(
++      "Battle for Bikini Bottom - Controls", static_cast<int>(880 * scale),
++      static_cast<int>(780 * scale),
++      SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
++  if (!window) {
++    std::cerr << "SDL_CreateWindow failed: " << SDL_GetError() << "\n";
++    SDL_Quit();
++    return 1;
++  }
++  SDL_Renderer *renderer = SDL_CreateRenderer(window, nullptr);
++  if (!renderer) {
++    std::cerr << "SDL_CreateRenderer failed: " << SDL_GetError() << "\n";
++    SDL_DestroyWindow(window);
++    SDL_Quit();
++    return 1;
++  }
++  SDL_SetRenderVSync(renderer, 1);
++
++  IMGUI_CHECKVERSION();
++  ImGui::CreateContext();
++  ImGuiIO &io = ImGui::GetIO();
++  io.IniFilename = nullptr;
++  ImGui::StyleColorsDark();
++  ImGui::GetStyle().ScaleAllSizes(scale);
++  ImGui::GetStyle().FontScaleDpi = scale;
++  ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
++  ImGui_ImplSDLRenderer3_Init(renderer);
++
++  std::array<std::string, kRows.size()> keyboard;
++  std::array<std::string, kRows.size()> controller;
++  auto reset_keyboard = [&] {
++    for (std::size_t i = 0; i < kRows.size(); ++i)
++      keyboard[i] = kRows[i].keyboard_default;
++  };
++  auto reset_controller = [&] {
++    for (std::size_t i = 0; i < kRows.size(); ++i)
++      controller[i] = kRows[i].controller_default;
++  };
++  reset_keyboard();
++  reset_controller();
++
++  std::vector<ControllerOption> pads;
++  std::size_t pad_index = 0;
++  SDL_Gamepad *opened_pad = nullptr;
++  SDL_JoystickID opened_pad_id = 0;
++
++  auto close_pad = [&] {
++    if (opened_pad) {
++      SDL_CloseGamepad(opened_pad);
++      opened_pad = nullptr;
++    }
++    opened_pad_id = 0;
++  };
++  auto refresh_pads = [&] {
++    close_pad();
++    pads = EnumerateControllers();
++    pad_index = 0;
++    if (!pads.empty()) {
++      opened_pad = SDL_OpenGamepad(pads[pad_index].id);
++      if (opened_pad)
++        opened_pad_id = pads[pad_index].id;
++    }
++  };
++  refresh_pads();
++
++  int capture_row = -1;
++  bool capture_pad = false;
++  bool done = false;
++  bool saved = false;
++  std::string status =
++      "Click a binding, then press a key or a controller button.";
++  std::string error;
++
++  while (!done) {
++    bool refresh_requested = false;
++    SDL_Event event;
++    while (SDL_PollEvent(&event)) {
++      ImGui_ImplSDL3_ProcessEvent(&event);
++      if (event.type == SDL_EVENT_QUIT) {
++        done = true;
++        break;
++      }
++      if (event.type == SDL_EVENT_GAMEPAD_ADDED ||
++          event.type == SDL_EVENT_GAMEPAD_REMOVED)
++        refresh_requested = true;
++      if (capture_row < 0)
++        continue;
++      if (!capture_pad && event.type == SDL_EVENT_KEY_DOWN &&
++          !event.key.repeat) {
++        if (event.key.key == SDLK_ESCAPE) {
++          capture_row = -1;
++          status = "Canceled.";
++          continue;
++        }
++        const char *name = KeyboardKeyName(event.key.scancode);
++        if (name) {
++          keyboard[capture_row] = name;
++          status = std::string("Keyboard binding set to ") +
++                   KeyboardDisplayName(keyboard[capture_row]) + ".";
++          capture_row = -1;
++        } else {
++          status = "That key is not supported. Press another key, or Esc to cancel.";
++        }
++      } else if (capture_pad && opened_pad) {
++        std::string binding;
++        if (PadBindingFromEvent(event, opened_pad_id, &binding)) {
++          controller[capture_row] = binding;
++          status = std::string("Controller binding set to ") +
++                   PadDisplayName(binding) + ".";
++          capture_row = -1;
++        }
++      }
++    }
++    if (refresh_requested) {
++      refresh_pads();
++      capture_row = -1;
++    }
++    if (done)
++      break;
++
++    ImGui_ImplSDLRenderer3_NewFrame();
++    ImGui_ImplSDL3_NewFrame();
++    ImGui::NewFrame();
++
++    ImGui::SetNextWindowPos(ImVec2(0, 0));
++    ImGui::SetNextWindowSize(io.DisplaySize);
++    ImGui::Begin("##controls", nullptr,
++                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
++                     ImGuiWindowFlags_NoSavedSettings |
++                     ImGuiWindowFlags_NoBringToFrontOnFocus);
++    ImGui::TextUnformatted("Battle for Bikini Bottom - Controls Setup");
++    ImGui::TextWrapped(
++        "Set Player 1 controls for the keyboard and controller. Click a "
++        "binding, then press a key or a controller button. Press Esc to "
++        "cancel. Keyboard and controller bindings work at the same time.");
++    ImGui::Spacing();
++
++    if (pads.empty()) {
++      ImGui::TextUnformatted(
++          "No controller detected. Connect a controller, then click Refresh.");
++    } else {
++      ImGui::TextUnformatted("Controller:");
++      ImGui::SameLine();
++      ImGui::SetNextItemWidth(300);
++      if (ImGui::BeginCombo("##controller", pads[pad_index].name.c_str())) {
++        for (std::size_t i = 0; i < pads.size(); ++i) {
++          const bool selected = pad_index == i;
++          if (ImGui::Selectable(pads[i].name.c_str(), selected) &&
++              pad_index != i) {
++            pad_index = i;
++            close_pad();
++            opened_pad = SDL_OpenGamepad(pads[pad_index].id);
++            if (opened_pad)
++              opened_pad_id = pads[pad_index].id;
++            capture_row = -1;
++          }
++          if (selected)
++            ImGui::SetItemDefaultFocus();
++        }
++        ImGui::EndCombo();
++      }
++    }
++    ImGui::SameLine();
++    if (ImGui::Button("Refresh")) {
++      refresh_pads();
++      capture_row = -1;
++      status = "Refreshed controller list.";
++    }
++    ImGui::Spacing();
++
++    if (ImGui::BeginTable("bindings", 3,
++                          ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
++                              ImGuiTableFlags_SizingStretchProp)) {
++      ImGui::TableSetupColumn("Control",
++                              ImGuiTableColumnFlags_WidthFixed, 150.0f);
++      ImGui::TableSetupColumn("Keyboard",
++                              ImGuiTableColumnFlags_WidthStretch);
++      ImGui::TableSetupColumn("Controller",
++                              ImGuiTableColumnFlags_WidthStretch);
++      ImGui::TableHeadersRow();
++      for (int row = 0; row < static_cast<int>(kRows.size()); ++row) {
++        ImGui::TableNextRow();
++        ImGui::TableSetColumnIndex(0);
++        ImGui::AlignTextToFramePadding();
++        ImGui::TextUnformatted(kRows[row].label);
++        ImGui::PushID(row);
++
++        ImGui::TableSetColumnIndex(1);
++        const bool keyboard_capturing = capture_row == row && !capture_pad;
++        const std::string keyboard_label =
++            keyboard_capturing ? "Press a key..."
++                               : KeyboardDisplayName(keyboard[row]);
++        if (ImGui::Button(keyboard_label.c_str(),
++                          ImVec2(-FLT_MIN, 0.0f))) {
++          capture_row = row;
++          capture_pad = false;
++          status = "Press a key for " + std::string(kRows[row].label) +
++                   ". Press Esc to cancel.";
++        }
++
++        ImGui::TableSetColumnIndex(2);
++        const bool pad_capturing = capture_row == row && capture_pad;
++        const std::string pad_label =
++            pad_capturing ? "Press a button..."
++                          : PadDisplayName(controller[row]);
++        ImGui::BeginDisabled(pads.empty() || !opened_pad);
++        if (ImGui::Button(pad_label.c_str(), ImVec2(-FLT_MIN, 0.0f))) {
++          capture_row = row;
++          capture_pad = true;
++          status = "Press a controller button or stick for " +
++                   std::string(kRows[row].label) + ". Press Esc to cancel.";
++        }
++        ImGui::EndDisabled();
++        ImGui::PopID();
++      }
++      ImGui::EndTable();
++    }
++
++    ImGui::Spacing();
++    if (!error.empty()){
++      ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.30f, 1.0f), "%s",
++                         error.c_str());
++    } else {
++      ImGui::TextWrapped("%s", status.c_str());
++    }
++    ImGui::Spacing();
++
++    if (ImGui::Button("Reset Keyboard", ImVec2(150, 34)))
++      reset_keyboard();
++    ImGui::SameLine();
++    if (ImGui::Button("Reset Controller", ImVec2(160, 34)))
++      reset_controller();
++    ImGui::SameLine();
++    ImGui::BeginDisabled(pads.empty());
++    if (ImGui::Button("Reset All", ImVec2(100, 34))) {
++      reset_keyboard();
++      reset_controller();
++    }
++    ImGui::EndDisabled();
++    ImGui::SameLine(ImGui::GetWindowWidth() - 300.0f);
++    if (ImGui::Button("Save and Close", ImVec2(160, 34))) {
++      capture_row = -1;
++      error.clear();
++      const bool use_controller = !pads.empty();
++      const std::string pad_device =
++          use_controller && pad_index < pads.size() ? pads[pad_index].device : "";
++      if (SaveProfile(user_directory, pad_device, keyboard, controller,
++                      use_controller, &error)) {
++        saved = true;
++        done = true;
++      }
++    }
++    ImGui::SameLine();
++    if (ImGui::Button("Cancel", ImVec2(100, 34))) {
++      done = true;
++    }
++    ImGui::End();
++
++    ImGui::Render();
++    SDL_SetRenderScale(renderer, io.DisplayFramebufferScale.x,
++                       io.DisplayFramebufferScale.y);
++    SDL_SetRenderDrawColor(renderer, 18, 20, 28, 255);
++    SDL_RenderClear(renderer);
++    ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
++    SDL_RenderPresent(renderer);
++  }
++
++  close_pad();
++  ImGui_ImplSDLRenderer3_Shutdown();
++  ImGui_ImplSDL3_Shutdown();
++  ImGui::DestroyContext();
++  SDL_DestroyRenderer(renderer);
++  SDL_DestroyWindow(window);
++  SDL_Quit();
++  if (saved)
++    std::cout << "Controls saved to " << (user_directory / "Config" / "GCPadNew.ini")
++              << "\n";
++  return 0;
++#endif
++}
++
++} // namespace moderngekko::controls_editor
++
+ int RunMain(int argc, char **argv) {
+ #if defined(_WIN32)
+   if (!std::getenv("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD"))
+@@ -148,6 +856,7 @@ int RunMain(int argc, char **argv) {
+   std::string netplay_nickname;
+   std::string netplay_buffer;
+   std::vector<std::string> netplay_controllers;
++  bool configure_controls = false;
+   for (int i = 1; i < argc; ++i) {
+     const std::string arg = argv[i];
+     const auto value = [&](const char *option) -> const char * {
+@@ -220,6 +929,8 @@ int RunMain(int argc, char **argv) {
+       netplay_buffer = value("--buffer");
+     else if (arg == "--controller")
+       netplay_controllers.emplace_back(value("--controller"));
++    else if (arg == "--configure-controls")
++      configure_controls = true;
+     else if (arg == "--help" || arg == "-h") {
+       Usage();
+       return 0;
+@@ -229,6 +940,8 @@ int RunMain(int argc, char **argv) {
+       return 2;
+     }
+   }
++  if (configure_controls)
++    return moderngekko::controls_editor::RunControlsEditor(config.user_directory);
+   if (config.game_root.empty())
+     config.game_root =
+         ReadDefaultGame(config.user_directory, executable_directory);
