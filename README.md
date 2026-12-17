@@ -159,7 +159,7 @@ The static recompiled module is CPU-limited in this game (about 20 to 30 FPS). `
 
 ModernGekko has no in-game controller setup screen. It reads bindings from `GCPadNew.ini` in the user folder.
 
-**Controller:** Before you start the game, connect an SDL-compatible controller (Xbox, PlayStation, Switch, and most USB or Bluetooth gamepads). On every launch the runner finds connected controllers and maps up to four gamepads to GameCube ports 1 to 4. It restores your keyboard profile when no gamepad is connected. To turn off automatic setup, set `MODERNGEKKO_AUTO_CONTROLLER=0`.
+**Controller:** Before you start the game, connect an SDL-compatible controller (Xbox, PlayStation, Switch, and most USB or Bluetooth gamepads). On every launch the runner finds connected controllers and maps up to four gamepads to GameCube ports 1 to 4. Player 1 keeps the keyboard bindings too, so the keyboard still works while a gamepad is connected. It restores your keyboard profile when no gamepad is connected. To turn off automatic setup and use only the keyboard profile, set `MODERNGEKKO_AUTO_CONTROLLER=0`. If the controls do not work, delete `GCPadNew.ini` in the user folder and launch the game again to make a new profile.
 
 **Keyboard:** `Spongebob.exe` and `make run` install a keyboard profile for player 1 if `GCPadNew.ini` does not exist yet:
 
