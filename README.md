@@ -150,8 +150,9 @@ make llvm-run ISO=iso/bfbb.iso LLVM_DIR=/usr/lib/llvm-19/lib/cmake/llvm
 
 ## Performance
 
-`Spongebob.exe` uses the static recompiled game module by default. The module uses indexed chunk lookup (`DOLRECOMP_DISPATCH_LOOKUP=indexed`) for indirect branches, local loop dispatch, and direct cross-chunk calls. The default C backend is still slower than the Dolphin JIT core on some scenes, so FPS depends on your CPU.
+`Spongebob.exe` uses the static recompiled game module by default. The module uses indexed chunk lookup (`DOLRECOMP_DISPATCH_LOOKUP=indexed`) for indirect branches, local loops with a 4096-cycle budget, direct cross-chunk calls, and direct host calls. Generated C functions are `restrict`-qualified so hot guest state stays in host registers across memory stores. The memory path checks GameCube MEM1 first, and common finite floating-point and paired-single add/sub/mul operations use inline fast paths with an exact fallback for special values. The module also skips mod interception checks when no mods are loaded, and builds with MSVC `/O2 /Ob3` and link-time optimization (IPO/LTCG) by default. The default C backend can still be slower than the Dolphin JIT core on some scenes, so FPS depends on your CPU.
 
+- The first build after an update can take longer because LTO is enabled. Later builds reuse the cached module.
 - Set `MODERNGEKKO_STATICRECOMP=0` before you start `Spongebob.exe` to use the built-in Dolphin JIT64 core instead.
 - Set `MODERNGEKKO_CACHE_AFFINITY=1` to pin the runtime to the cores with the largest shared cache. This can help some CPUs.
 - Set `TOOLCHAIN=clang OPT_LEVEL=3` when you run `make recompile` to build the module with Clang and thin LTO.
@@ -188,15 +189,19 @@ The NTSC-U release needs a few settings that are included in this project:
 - [config/GQPE78.ini](config/GQPE78.ini) sets `CPUThread = False`, enables `VertexRounding`, and enables the `EFB Copy Fix`. The EFB fix prevents broken copies at resolutions above 1x, and vertex rounding fixes the shadows at those resolutions.
 - [config/GQPE78.ini](config/GQPE78.ini) also sets `AspectRatio = 1` (Force 16:9) and `wideScreenHack = True`, and enables the NTSC-U `16:9 Widescreen` Gecko code. The Widescreen Hack widens the 3D view without stretching it; the game HUD keeps its normal shape. The Gecko code fixes clipping at the edges of the wider view.
 - [patches/moderngekko/0001-support-byte-dol-patches.patch](patches/moderngekko/0001-support-byte-dol-patches.patch) adds `byte` patch support to `moderngekko-port`. Battle for Bikini Bottom's default `GQPE78.ini` uses `0x803CD04C:byte:0x00000000` for the EFB fix, which the pinned upstream tool rejects. `make moderngekko` applies this patch to `lib/ModernGekko` automatically.
+- `patches/recompcore/0001-static-recomp-performance.patch` adds the memory and floating-point fast paths, the host-call fast path, and module LTO settings to the nested `lib/ModernGekko/vendor/dolphin` tree.
+- `patches/dolrecomp/0001-static-recomp-performance.patch` adds `restrict`-qualified generated functions, the larger loop cycle budget, direct host calls, and inline paired-single/single/double add, sub, and mul fast paths to `lib/DolRecomp`.
 
-The upstream revisions are pinned as Git submodule commits. If `scripts/apply-patches.sh` reports a conflict, the `lib/ModernGekko` checkout is not at the pinned revision or has local changes.
+The upstream revisions are pinned as Git submodule commits. If `scripts/apply-patches.sh` reports a conflict, one of the submodule checkouts is not at the pinned revision or has local changes.
 
 ## Repository layout
 
 ```text
 config/GQPE78.ini                                GameCube game settings override
 patches/moderngekko/                             Patches for the pinned ModernGekko source
-scripts/apply-patches.sh                         Applies the ModernGekko patch safely
+patches/recompcore/                              Patches for the nested RecompCore source
+patches/dolrecomp/                               Patches for the pinned DolRecomp source
+scripts/apply-patches.sh                         Applies all project patches safely
 scripts/check-build.sh                           Checks compiler and build tools
 scripts/extract-game.sh                          Extracts and verifies the disc image
 scripts/install_input_profile.py                 Creates the default keyboard profile

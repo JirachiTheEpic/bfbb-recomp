@@ -1,0 +1,223 @@
+diff --git a/src/backend/dispatch.c b/src/backend/dispatch.c
+index 14c7045..fee20b2 100644
+--- a/src/backend/dispatch.c
++++ b/src/backend/dispatch.c
+@@ -354,12 +354,12 @@ void emit_dispatch_helpers(FILE* out, const FunctionList* funcs, u32 entry_point
+     fprintf(out, "    u32 alias;\n");
+     fprintf(out, "    ctx->pc = address;\n");
+     fprintf(out, "    if (dolrecomp_dispatch_replacement(ctx, address)) return 1;\n");
+-    fprintf(out, "    if (ctx->host_call && ppc_host_call(ctx, address)) return 1;\n");
++    fprintf(out, "    if (ctx->host_call && ctx->host_call(ctx, address)) return 1;\n");
+     fprintf(out, "    if (dolrecomp_call_original(ctx, address)) return 1;\n");
+     fprintf(out, "    if (dolrecomp_physical_pc_alias(ctx, address, &alias)) {\n");
+     fprintf(out, "        ctx->pc = alias;\n");
+     fprintf(out, "        if (dolrecomp_dispatch_replacement(ctx, alias)) return 1;\n");
+-    fprintf(out, "        if (ctx->host_call && ppc_host_call(ctx, alias)) return 1;\n");
++    fprintf(out, "        if (ctx->host_call && ctx->host_call(ctx, alias)) return 1;\n");
+     fprintf(out, "        if (dolrecomp_call_original(ctx, alias)) return 1;\n");
+     fprintf(out, "    }\n");
+     fprintf(out, "    return 0;\n");
+diff --git a/src/backend/emitter.c b/src/backend/emitter.c
+index 45c3286..4856fce 100644
+--- a/src/backend/emitter.c
++++ b/src/backend/emitter.c
+@@ -365,7 +365,7 @@ static bool emit_cross_chunk_call(FILE* out, const PPCInst* inst,
+ 
+     fprintf(out, "            ctx->pc = 0x%08Xu;\n", inst->branch_target);
+     fprintf(out, "            if (dolrecomp_call_enter()) {\n");
+-    fprintf(out, "                void func_%08X(CPUState* ctx);\n", target_chunk);
++    fprintf(out, "                void func_%08X(CPUState* DOLRECOMP_RESTRICT ctx);\n", target_chunk);
+     fprintf(out, "                func_%08X(ctx);\n", target_chunk);
+     fprintf(out, "                dolrecomp_call_leave();\n");
+     fprintf(out, "                if (ctx->pc == 0x%08Xu) goto label_%08X;\n",
+@@ -493,8 +493,17 @@ void emit_header_for_cpu(FILE* out, DolRecompCPU cpu) {
+         "#endif\n"
+         "#include DOLRECOMP_CPU_HEADER\n"
+         "\n"
++        "#if defined(_MSC_VER)\n"
++        "#define DOLRECOMP_RESTRICT __restrict\n"
++        "#else\n"
++        "#define DOLRECOMP_RESTRICT restrict\n"
++        "#endif\n"
++        "\n"
++        "/* Yield to the chassis less often. Guest RAM does not alias CPUState,\n"
++        "   so the restrict qualifiers let the compiler keep guest state in\n"
++        "   registers across memory accesses and run longer native loops. */\n"
+         "#ifndef DOLRECOMP_C_LOOP_CYCLE_BUDGET\n"
+-        "#define DOLRECOMP_C_LOOP_CYCLE_BUDGET 256\n"
++        "#define DOLRECOMP_C_LOOP_CYCLE_BUDGET 4096\n"
+         "#endif\n"
+         "\n"
+         "/* Cross-chunk calls turn guest recursion into host recursion, and a\n"
+@@ -1094,17 +1103,35 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+         break;
+ 
+     case PPC_OP_FADDS:
+-        fprintf(out, "    ppc_fadds(ctx, %u, %u, %u);\n", inst->rD, inst->rA, inst->rB);
++        fprintf(out,
++                "#if defined(GXRUNTIME_FP_FAST)\n"
++                "    if (!ppc_fadds_fast(ctx, %u, %u, %u))\n"
++                "#endif\n"
++                "    ppc_fadds(ctx, %u, %u, %u);\n",
++                inst->rD, inst->rA, inst->rB,
++                inst->rD, inst->rA, inst->rB);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+ 
+     case PPC_OP_FSUBS:
+-        fprintf(out, "    ppc_fsubs(ctx, %u, %u, %u);\n", inst->rD, inst->rA, inst->rB);
++        fprintf(out,
++                "#if defined(GXRUNTIME_FP_FAST)\n"
++                "    if (!ppc_fsubs_fast(ctx, %u, %u, %u))\n"
++                "#endif\n"
++                "    ppc_fsubs(ctx, %u, %u, %u);\n",
++                inst->rD, inst->rA, inst->rB,
++                inst->rD, inst->rA, inst->rB);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+ 
+     case PPC_OP_FMULS:
+-        fprintf(out, "    ppc_fmuls(ctx, %u, %u, %u);\n", inst->rD, inst->rA, inst->rC);
++        fprintf(out,
++                "#if defined(GXRUNTIME_FP_FAST)\n"
++                "    if (!ppc_fmuls_fast(ctx, %u, %u, %u))\n"
++                "#endif\n"
++                "    ppc_fmuls(ctx, %u, %u, %u);\n",
++                inst->rD, inst->rA, inst->rC,
++                inst->rD, inst->rA, inst->rC);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+ 
+@@ -1136,17 +1163,35 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+     }
+ 
+     case PPC_OP_FADD:
+-        fprintf(out, "    ppc_fadd(ctx, %u, %u, %u);\n", inst->rD, inst->rA, inst->rB);
++        fprintf(out,
++                "#if defined(GXRUNTIME_FP_FAST)\n"
++                "    if (!ppc_fadd_fast(ctx, %u, %u, %u))\n"
++                "#endif\n"
++                "    ppc_fadd(ctx, %u, %u, %u);\n",
++                inst->rD, inst->rA, inst->rB,
++                inst->rD, inst->rA, inst->rB);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+ 
+     case PPC_OP_FSUB:
+-        fprintf(out, "    ppc_fsub(ctx, %u, %u, %u);\n", inst->rD, inst->rA, inst->rB);
++        fprintf(out,
++                "#if defined(GXRUNTIME_FP_FAST)\n"
++                "    if (!ppc_fsub_fast(ctx, %u, %u, %u))\n"
++                "#endif\n"
++                "    ppc_fsub(ctx, %u, %u, %u);\n",
++                inst->rD, inst->rA, inst->rB,
++                inst->rD, inst->rA, inst->rB);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+ 
+     case PPC_OP_FMUL:
+-        fprintf(out, "    ppc_fmul(ctx, %u, %u, %u);\n", inst->rD, inst->rA, inst->rC);
++        fprintf(out,
++                "#if defined(GXRUNTIME_FP_FAST)\n"
++                "    if (!ppc_fmul_fast(ctx, %u, %u, %u))\n"
++                "#endif\n"
++                "    ppc_fmul(ctx, %u, %u, %u);\n",
++                inst->rD, inst->rA, inst->rC,
++                inst->rD, inst->rA, inst->rC);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+ 
+@@ -1277,19 +1322,34 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+         break;
+ 
+     case PPC_OP_PS_ADD:
+-        fprintf(out, "    ppc_ps_add_op(ctx, %u, %u, %u);\n",
++        fprintf(out,
++                "#if defined(GXRUNTIME_FP_FAST)\n"
++                "    if (!ppc_ps_add_fast(ctx, %u, %u, %u))\n"
++                "#endif\n"
++                "    ppc_ps_add_op(ctx, %u, %u, %u);\n",
++                inst->rD, inst->rA, inst->rB,
+                 inst->rD, inst->rA, inst->rB);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+ 
+     case PPC_OP_PS_SUB:
+-        fprintf(out, "    ppc_ps_sub_op(ctx, %u, %u, %u);\n",
++        fprintf(out,
++                "#if defined(GXRUNTIME_FP_FAST)\n"
++                "    if (!ppc_ps_sub_fast(ctx, %u, %u, %u))\n"
++                "#endif\n"
++                "    ppc_ps_sub_op(ctx, %u, %u, %u);\n",
++                inst->rD, inst->rA, inst->rB,
+                 inst->rD, inst->rA, inst->rB);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+ 
+     case PPC_OP_PS_MUL:
+-        fprintf(out, "    ppc_ps_mul_op(ctx, %u, %u, %u);\n",
++        fprintf(out,
++                "#if defined(GXRUNTIME_FP_FAST)\n"
++                "    if (!ppc_ps_mul_fast(ctx, %u, %u, %u))\n"
++                "#endif\n"
++                "    ppc_ps_mul_op(ctx, %u, %u, %u);\n",
++                inst->rD, inst->rA, inst->rC,
+                 inst->rD, inst->rA, inst->rC);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+@@ -1887,7 +1947,7 @@ static void emit_counted_loop(FILE* out, const PPCInst* insts,
+     u32 loop_address = insts[first].address;
+     u32 continuation = insts[last].address + 4u;
+ 
+-    fprintf(out, "static void loop_%08X(CPUState* ctx) {\n", loop_address);
++    fprintf(out, "static void loop_%08X(CPUState* DOLRECOMP_RESTRICT ctx) {\n", loop_address);
+     fprintf(out, "label_%08X:\n", loop_address);
+     fprintf(out, "    ctx->downcount -= %u;\n", cfg->block_cycles[first]);
+     for (u32 i = first; i <= last; ++i) {
+@@ -1920,7 +1980,7 @@ bool emit_function(FILE* out, const PPCInst* insts, u32 count, u32 func_addr) {
+                               cfg.loop_ends[i]);
+     }
+ 
+-    fprintf(out, "void func_%08X(CPUState* ctx) {\n", func_addr);
++    fprintf(out, "void func_%08X(CPUState* DOLRECOMP_RESTRICT ctx) {\n", func_addr);
+     fprintf(out, "    switch (ctx->pc) {\n");
+     for (u32 i = 0; i < count; i++) {
+         fprintf(out, "    case 0x%08Xu: goto label_%08X;\n",
+diff --git a/src/backend/variant_output.c b/src/backend/variant_output.c
+index b54e4f8..58f9be6 100644
+--- a/src/backend/variant_output.c
++++ b/src/backend/variant_output.c
+@@ -22,13 +22,13 @@ static void emit_dispatch(FILE* out, const char* suffix) {
+             "    u32 alias;\n"
+             "    ctx->pc = address;\n"
+             "    if (dolrecomp_dispatch_replacement(ctx, address)) return 1;\n"
+-            "    if (ctx->host_call && ppc_host_call(ctx, address)) return 1;\n"
++            "    if (ctx->host_call && ctx->host_call(ctx, address)) return 1;\n"
+             "    DolRecompFunction fn = dolrecomp_find_original%s(address);\n"
+             "    if (fn) { fn(ctx); return 1; }\n"
+             "    if (dolrecomp_physical_pc_alias(ctx, address, &alias)) {\n"
+             "        ctx->pc = alias;\n"
+             "        if (dolrecomp_dispatch_replacement(ctx, alias)) return 1;\n"
+-            "        if (ctx->host_call && ppc_host_call(ctx, alias)) return 1;\n"
++            "        if (ctx->host_call && ctx->host_call(ctx, alias)) return 1;\n"
+             "        fn = dolrecomp_find_original%s(alias);\n"
+             "        if (fn) { fn(ctx); return 1; }\n"
+             "    }\n"
+diff --git a/tests/test_dispatch.c b/tests/test_dispatch.c
+index b9cc0e4..072c97f 100644
+--- a/tests/test_dispatch.c
++++ b/tests/test_dispatch.c
+@@ -113,11 +113,11 @@ int main(void) {
+                  "if (dolrecomp_dispatch_replacement(ctx, address)) return 1;") != NULL,
+           "public dispatcher supports module replacements");
+     check(strstr(code,
+-                 "if (ctx->host_call && ppc_host_call(ctx, address)) return 1;") != NULL,
++                 "if (ctx->host_call && ctx->host_call(ctx, address)) return 1;") != NULL,
+           "public dispatcher checks installed host replacements first");
+     check(strstr(code, "dolrecomp_physical_pc_alias") != NULL &&
+           strstr(code,
+-                 "if (ctx->host_call && ppc_host_call(ctx, alias)) return 1;") != NULL &&
++                 "if (ctx->host_call && ctx->host_call(ctx, alias)) return 1;") != NULL &&
+           strstr(code, "if (dolrecomp_call_original(ctx, alias)) return 1;") != NULL,
+           "public dispatcher retries physical MEM1 aliases");
+     check(strstr(code, "if (dolrecomp_call_original(ctx, address)) return 1;") != NULL,

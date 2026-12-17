@@ -1,0 +1,74 @@
+diff --git a/src/runtime/dolphin_runtime.cpp b/src/runtime/dolphin_runtime.cpp
+index f9b5405..8eb9099 100644
+--- a/src/runtime/dolphin_runtime.cpp
++++ b/src/runtime/dolphin_runtime.cpp
+@@ -704,6 +704,8 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
+   recomp_source.host_call_contains = &ModManager::HostCallContains;
+   recomp_source.host_call_range_contains =
+       &ModManager::HostCallRangeContains;
++  recomp_source.host_call_active = &ModManager::HostCallActive;
++  recomp_source.host_call_generation = &ModManager::HostCallGeneration;
+   recomp_source.host_call_user = impl->mods.get();
+   jit.SetStaticRecompModuleSource(std::move(recomp_source));
+ 
+diff --git a/src/runtime/mod_loader.cpp b/src/runtime/mod_loader.cpp
+index 4b2345f..67f1ae4 100644
+--- a/src/runtime/mod_loader.cpp
++++ b/src/runtime/mod_loader.cpp
+@@ -567,6 +567,8 @@ bool ModManager::Dispatch(CPUState *state, std::uint32_t address) {
+     m_impl->runtime_started = true;
+     TriggerEvent("*", "runtime_start", state);
+   }
++  if (!HasGuestInterception())
++    return false;
+   if (!m_impl->pending_returns.empty() &&
+       m_impl->pending_returns.back().address == address &&
+       m_impl->pending_returns.back().stack_pointer == state->gpr[1]) {
+@@ -630,6 +632,8 @@ const std::vector<LoadedModInfo> &ModManager::GetLoadedMods() const {
+ }
+ 
+ bool ModManager::HandlesAddress(std::uint32_t address) const {
++  if (!HasGuestInterception())
++    return false;
+   if (m_impl->patches.contains(address) || m_impl->hooks.contains(address))
+     return true;
+   return std::ranges::any_of(m_impl->pending_returns,
+@@ -639,7 +643,7 @@ bool ModManager::HandlesAddress(std::uint32_t address) const {
+ }
+ 
+ bool ModManager::HandlesRange(std::uint32_t start, std::uint32_t end) const {
+-  if (start >= end)
++  if (!HasGuestInterception() || start >= end)
+     return false;
+   const auto inside = [start, end](const auto &entry) {
+     return entry.first >= start && entry.first < end;
+@@ -682,8 +686,7 @@ bool ModManager::HostCallRangeContains(std::uint32_t start, std::uint32_t end,
+ }
+ 
+ bool ModManager::HostCallActive(void *user_data) {
+-  return user_data &&
+-         static_cast<ModManager *>(user_data)->HasGuestInterception();
++  return user_data && !static_cast<ModManager *>(user_data)->Empty();
+ }
+ 
+ std::uint64_t ModManager::HostCallGeneration(void *user_data) {
+diff --git a/tools/moderngekko_port.cpp b/tools/moderngekko_port.cpp
+index a634fca..b02bf2c 100644
+--- a/tools/moderngekko_port.cpp
++++ b/tools/moderngekko_port.cpp
+@@ -35,6 +35,7 @@ namespace
+ constexpr std::string_view RECOMPCORE_REVISION = "55c7b023fa0f4eba1cf3fdbbb25b1c5ec468d5ac";
+ constexpr std::string_view DOLRECOMP_REVISION =
+     "1bec3554ecc4817cf78319ca3d8a0669477f29fa";
++constexpr std::string_view PROJECT_OPTIMIZATION_REVISION = "bfbb-opt-3";
+ 
+ using moderngekko::port::BuildOptions;
+ using moderngekko::port::PgoRunOptions;
+@@ -693,6 +694,7 @@ std::optional<fs::path> Build(const char* argv0, const fs::path& root,
+       std::string(architecture) + "|" + flags + "|backend=" + options.backend +
+       "|patches=" + patches.fingerprint + "|dolrecomp_binary=" +
+       *dolrecomp_hash + "|" + moderngekko::pgo::PgoCacheIdentity(options.pgo) +
++      "|project_opt=" + std::string(PROJECT_OPTIMIZATION_REVISION) +
+       DolRecompCodegenIdentity();
+   std::ostringstream key_tail;
+   key_tail << std::hex << std::setfill('0') << std::setw(16) << Fnv1a(identity);

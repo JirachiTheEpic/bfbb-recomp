@@ -1,0 +1,509 @@
+diff --git a/GXRuntime/include/core/cpu.h b/GXRuntime/include/core/cpu.h
+index e242b00259..fb9a081cbf 100644
+--- a/GXRuntime/include/core/cpu.h
++++ b/GXRuntime/include/core/cpu.h
+@@ -9,10 +9,24 @@ extern "C" {
+ // more msvc shit fuck msvc
+ #if defined(_MSC_VER)
+ #define GXRUNTIME_ALWAYS_INLINE __forceinline
++#define GXRUNTIME_RESTRICT __restrict
+ #elif defined(__GNUC__) || defined(__clang__)
+ #define GXRUNTIME_ALWAYS_INLINE inline __attribute__((always_inline))
++#if defined(__cplusplus)
++#define GXRUNTIME_RESTRICT
++#else
++#define GXRUNTIME_RESTRICT restrict
++#endif
+ #else
+ #define GXRUNTIME_ALWAYS_INLINE inline
++#define GXRUNTIME_RESTRICT
++#endif
++#if defined(__clang__) || defined(__GNUC__)
++#define GXRUNTIME_LIKELY(x) __builtin_expect(!!(x), 1)
++#define GXRUNTIME_UNLIKELY(x) __builtin_expect(!!(x), 0)
++#else
++#define GXRUNTIME_LIKELY(x) (x)
++#define GXRUNTIME_UNLIKELY(x) (x)
+ #endif
+ 
+ // Minimal CPU support ABI for generated code and CPU tests.
+@@ -171,38 +185,38 @@ typedef void (*PPCMemWriteJournal)(u32 offset, u32 size, void* user);
+ extern PPCMemWriteJournal g_mem_write_journal;
+ extern void* g_mem_write_journal_user;
+ 
+-static GXRUNTIME_ALWAYS_INLINE u8* get_ram_ptr(CPUState* cpu, u32 addr, u32 size, u32* out_offset) {
+-    u32 masked_addr = addr & ~0x40000000u;
+-    
+-    // Check MEM2 (EXRAM) first as it is much more common in Wii titles
+-    if (cpu->exram) {
+-        u32 offset = masked_addr - 0x90000000u;
+-        if (offset <= cpu->exram_size - size) {
+-            if (out_offset) *out_offset = (u32)-1;
+-            return cpu->exram + offset;
+-        }
+-    }
+-    
+-    // Check MEM1
+-    u32 offset = masked_addr - 0x80000000u;
+-    if (offset <= cpu->ram_size - size) {
++static GXRUNTIME_ALWAYS_INLINE u8* get_ram_ptr(CPUState* GXRUNTIME_RESTRICT cpu, u32 addr, u32 size, u32* out_offset) {
++    const u32 masked_addr = addr & ~0x40000000u;
++
++    // Check MEM1 first: GameCube has no EXRAM, so this skips the exram test
++    // on every memory access. Wii MEM2 addresses fall through below.
++    const u32 offset = masked_addr - 0x80000000u;
++    if (GXRUNTIME_LIKELY(offset <= cpu->ram_size - size)) {
+         if (out_offset) *out_offset = offset;
+         return cpu->ram + offset;
+     }
+-    
++
++    if (GXRUNTIME_UNLIKELY(cpu->exram != NULL)) {
++        const u32 exram_offset = masked_addr - 0x90000000u;
++        if (exram_offset <= cpu->exram_size - size) {
++            if (out_offset) *out_offset = (u32)-1;
++            return cpu->exram + exram_offset;
++        }
++    }
++
+     return NULL;
+ }
+ 
+ static GXRUNTIME_ALWAYS_INLINE void clear_matching_reservation(CPUState* cpu, u32 addr) {
+-    u32 reserve_addr = cpu->reserve_addr & ~0x40000000u;
+-    u32 store_addr = addr & ~0x40000000u;
+-    if (cpu->reserve_valid && ((reserve_addr ^ store_addr) & ~31u) == 0)
++    const u32 reserve_addr = cpu->reserve_addr & ~0x40000000u;
++    const u32 store_addr = addr & ~0x40000000u;
++    if (((reserve_addr ^ store_addr) & ~31u) == 0)
+         cpu->reserve_valid = false;
+ }
+ 
+-static GXRUNTIME_ALWAYS_INLINE u64 mem_read64(CPUState* cpu, u32 addr) {
++static GXRUNTIME_ALWAYS_INLINE u64 mem_read64(CPUState* GXRUNTIME_RESTRICT cpu, u32 addr) {
+     u8* ptr = get_ram_ptr(cpu, addr, 8, NULL);
+-    if (ptr == NULL) {
++    if (GXRUNTIME_UNLIKELY(ptr == NULL)) {
+         if (cpu->external_read)
+             return cpu->external_read(cpu, addr, 8);
+         return 0;
+@@ -210,23 +224,25 @@ static GXRUNTIME_ALWAYS_INLINE u64 mem_read64(CPUState* cpu, u32 addr) {
+     return read_be64(ptr);
+ }
+ 
+-static GXRUNTIME_ALWAYS_INLINE void mem_write64(CPUState* cpu, u32 addr, u64 value) {
++static GXRUNTIME_ALWAYS_INLINE void mem_write64(CPUState* GXRUNTIME_RESTRICT cpu, u32 addr, u64 value) {
+     u32 offset;
+     u8* ptr = get_ram_ptr(cpu, addr, 8, &offset);
+-    if (ptr == NULL) {
++    if (GXRUNTIME_UNLIKELY(ptr == NULL)) {
+         if (cpu->external_write) {
+             cpu->external_write(cpu, addr, value, 8);
+         }
+         return;
+     }
+-    clear_matching_reservation(cpu, addr);
+-    if (g_mem_write_journal && offset != (u32)-1) g_mem_write_journal(offset, 8, g_mem_write_journal_user);
++    if (GXRUNTIME_UNLIKELY(cpu->reserve_valid))
++        clear_matching_reservation(cpu, addr);
++    if (GXRUNTIME_UNLIKELY(g_mem_write_journal != NULL) && offset != (u32)-1)
++        g_mem_write_journal(offset, 8, g_mem_write_journal_user);
+     write_be64(ptr, value);
+ }
+ 
+-static GXRUNTIME_ALWAYS_INLINE u32 mem_read32(CPUState* cpu, u32 addr) {
++static GXRUNTIME_ALWAYS_INLINE u32 mem_read32(CPUState* GXRUNTIME_RESTRICT cpu, u32 addr) {
+     u8* ptr = get_ram_ptr(cpu, addr, 4, NULL);
+-    if (ptr == NULL) {
++    if (GXRUNTIME_UNLIKELY(ptr == NULL)) {
+         if (cpu->external_read)
+             return (u32)cpu->external_read(cpu, addr, 4);
+         return 0;
+@@ -234,23 +250,25 @@ static GXRUNTIME_ALWAYS_INLINE u32 mem_read32(CPUState* cpu, u32 addr) {
+     return read_be32(ptr);
+ }
+ 
+-static GXRUNTIME_ALWAYS_INLINE void mem_write32(CPUState* cpu, u32 addr, u32 value) {
++static GXRUNTIME_ALWAYS_INLINE void mem_write32(CPUState* GXRUNTIME_RESTRICT cpu, u32 addr, u32 value) {
+     u32 offset;
+     u8* ptr = get_ram_ptr(cpu, addr, 4, &offset);
+-    if (ptr == NULL) {
++    if (GXRUNTIME_UNLIKELY(ptr == NULL)) {
+         if (cpu->external_write) {
+             cpu->external_write(cpu, addr, value, 4);
+         }
+         return;
+     }
+-    clear_matching_reservation(cpu, addr);
+-    if (g_mem_write_journal && offset != (u32)-1) g_mem_write_journal(offset, 4, g_mem_write_journal_user);
++    if (GXRUNTIME_UNLIKELY(cpu->reserve_valid))
++        clear_matching_reservation(cpu, addr);
++    if (GXRUNTIME_UNLIKELY(g_mem_write_journal != NULL) && offset != (u32)-1)
++        g_mem_write_journal(offset, 4, g_mem_write_journal_user);
+     write_be32(ptr, value);
+ }
+ 
+-static GXRUNTIME_ALWAYS_INLINE u16 mem_read16(CPUState* cpu, u32 addr) {
++static GXRUNTIME_ALWAYS_INLINE u16 mem_read16(CPUState* GXRUNTIME_RESTRICT cpu, u32 addr) {
+     u8* ptr = get_ram_ptr(cpu, addr, 2, NULL);
+-    if (ptr == NULL) {
++    if (GXRUNTIME_UNLIKELY(ptr == NULL)) {
+         if (cpu->external_read)
+             return (u16)cpu->external_read(cpu, addr, 2);
+         return 0;
+@@ -258,23 +276,25 @@ static GXRUNTIME_ALWAYS_INLINE u16 mem_read16(CPUState* cpu, u32 addr) {
+     return read_be16(ptr);
+ }
+ 
+-static GXRUNTIME_ALWAYS_INLINE void mem_write16(CPUState* cpu, u32 addr, u16 value) {
++static GXRUNTIME_ALWAYS_INLINE void mem_write16(CPUState* GXRUNTIME_RESTRICT cpu, u32 addr, u16 value) {
+     u32 offset;
+     u8* ptr = get_ram_ptr(cpu, addr, 2, &offset);
+-    if (ptr == NULL) {
++    if (GXRUNTIME_UNLIKELY(ptr == NULL)) {
+         if (cpu->external_write) {
+             cpu->external_write(cpu, addr, value, 2);
+         }
+         return;
+     }
+-    clear_matching_reservation(cpu, addr);
+-    if (g_mem_write_journal && offset != (u32)-1) g_mem_write_journal(offset, 2, g_mem_write_journal_user);
++    if (GXRUNTIME_UNLIKELY(cpu->reserve_valid))
++        clear_matching_reservation(cpu, addr);
++    if (GXRUNTIME_UNLIKELY(g_mem_write_journal != NULL) && offset != (u32)-1)
++        g_mem_write_journal(offset, 2, g_mem_write_journal_user);
+     write_be16(ptr, value);
+ }
+ 
+-static GXRUNTIME_ALWAYS_INLINE u8 mem_read8(CPUState* cpu, u32 addr) {
++static GXRUNTIME_ALWAYS_INLINE u8 mem_read8(CPUState* GXRUNTIME_RESTRICT cpu, u32 addr) {
+     u8* ptr = get_ram_ptr(cpu, addr, 1, NULL);
+-    if (ptr == NULL) {
++    if (GXRUNTIME_UNLIKELY(ptr == NULL)) {
+         if (cpu->external_read)
+             return (u8)cpu->external_read(cpu, addr, 1);
+         return 0;
+@@ -282,21 +302,26 @@ static GXRUNTIME_ALWAYS_INLINE u8 mem_read8(CPUState* cpu, u32 addr) {
+     return *ptr;
+ }
+ 
+-static GXRUNTIME_ALWAYS_INLINE void mem_write8(CPUState* cpu, u32 addr, u8 value) {
++static GXRUNTIME_ALWAYS_INLINE void mem_write8(CPUState* GXRUNTIME_RESTRICT cpu, u32 addr, u8 value) {
+     u32 offset;
+     u8* ptr = get_ram_ptr(cpu, addr, 1, &offset);
+-    if (ptr == NULL) {
++    if (GXRUNTIME_UNLIKELY(ptr == NULL)) {
+         if (cpu->external_write) {
+             cpu->external_write(cpu, addr, value, 1);
+         }
+         return;
+     }
+-    clear_matching_reservation(cpu, addr);
+-    if (g_mem_write_journal && offset != (u32)-1) g_mem_write_journal(offset, 1, g_mem_write_journal_user);
++    if (GXRUNTIME_UNLIKELY(cpu->reserve_valid))
++        clear_matching_reservation(cpu, addr);
++    if (GXRUNTIME_UNLIKELY(g_mem_write_journal != NULL) && offset != (u32)-1)
++        g_mem_write_journal(offset, 1, g_mem_write_journal_user);
+     *ptr = value;
+ }
+ 
+ #undef GXRUNTIME_ALWAYS_INLINE
++#undef GXRUNTIME_RESTRICT
++#undef GXRUNTIME_LIKELY
++#undef GXRUNTIME_UNLIKELY
+ 
+ bool cpu_init(CPUState* cpu);
+ void cpu_free(CPUState* cpu);
+@@ -453,6 +478,178 @@ void ppc_tlbie(CPUState* cpu, u32 ea, u32 cia);
+ void ppc_fpscr_updated(CPUState* cpu);
+ void ppc_memory_fence(void);
+ 
++/* Fast paths for the common finite floating-point arithmetic case. The
++ * out-of-line functions handle denormals, NaNs, infinities and NI. */
++#if defined(_MSC_VER)
++#define GXRUNTIME_PS_INLINE __forceinline
++#else
++#define GXRUNTIME_PS_INLINE inline __attribute__((always_inline))
++#endif
++#define GXRUNTIME_FP_FAST 1
++
++static GXRUNTIME_PS_INLINE bool ppc_f64_finite_fast(f64 value) {
++    return (f64_bits(value) & 0x7FF0000000000000ull) !=
++           0x7FF0000000000000ull;
++}
++
++static GXRUNTIME_PS_INLINE u32 ppc_classify_f32_fast(f32 value) {
++    u32 bits;
++    memcpy(&bits, &value, sizeof(bits));
++    const u32 sign = bits >> 31;
++    const u32 exponent = bits & 0x7F800000u;
++    const u32 fraction = bits & 0x007FFFFFu;
++    if (exponent == 0x7F800000u)
++        return fraction ? 0x11u : (sign ? 0x09u : 0x05u);
++    if (exponent == 0)
++        return fraction ? (sign ? 0x18u : 0x14u) : (sign ? 0x12u : 0x02u);
++    return sign ? 0x08u : 0x04u;
++}
++
++static GXRUNTIME_PS_INLINE void ppc_set_fprf_fast(CPUState* cpu, u32 value) {
++    cpu->fpscr = (cpu->fpscr & ~(0x1Fu << 12)) | ((value & 0x1Fu) << 12);
++}
++
++static GXRUNTIME_PS_INLINE u32 ppc_classify_f64_fast(f64 value) {
++    const u64 bits = f64_bits(value);
++    const u64 sign = bits >> 63;
++    const u64 exponent = bits & 0x7FF0000000000000ull;
++    const u64 fraction = bits & 0x000FFFFFFFFFFFFFull;
++    if (exponent == 0x7FF0000000000000ull)
++        return fraction ? 0x11u : (sign ? 0x09u : 0x05u);
++    if (exponent == 0)
++        return fraction ? (sign ? 0x18u : 0x14u) : (sign ? 0x12u : 0x02u);
++    return sign ? 0x08u : 0x04u;
++}
++
++static GXRUNTIME_PS_INLINE bool ppc_fadds_fast(CPUState* cpu, u8 d, u8 a, u8 b) {
++    if (cpu->fpscr & 0x4u)
++        return false;
++    const f64 r = cpu->fpr[a] + cpu->fpr[b];
++    if (!ppc_f64_finite_fast(r))
++        return false;
++    const f32 value = (f32)r;
++    cpu->fpr[d] = (f64)value;
++    cpu->ps1[d] = (f64)value;
++    ppc_set_fprf_fast(cpu, ppc_classify_f32_fast(value));
++    return true;
++}
++
++static GXRUNTIME_PS_INLINE bool ppc_fsubs_fast(CPUState* cpu, u8 d, u8 a, u8 b) {
++    if (cpu->fpscr & 0x4u)
++        return false;
++    const f64 r = cpu->fpr[a] - cpu->fpr[b];
++    if (!ppc_f64_finite_fast(r))
++        return false;
++    const f32 value = (f32)r;
++    cpu->fpr[d] = (f64)value;
++    cpu->ps1[d] = (f64)value;
++    ppc_set_fprf_fast(cpu, ppc_classify_f32_fast(value));
++    return true;
++}
++
++static GXRUNTIME_PS_INLINE bool ppc_fmuls_fast(CPUState* cpu, u8 d, u8 a, u8 c) {
++    if (cpu->fpscr & 0x4u)
++        return false;
++    const u64 b = f64_bits(cpu->fpr[c]);
++    const u64 expmask = 0x7FF0000000000000ull;
++    const u64 fracmask = 0x000FFFFFFFFFFFFFull;
++    if ((b & expmask) == 0 && (b & fracmask) != 0)
++        return false;
++    const f64 cv = f64_value((b & 0xFFFFFFFFF8000000ull) + (b & 0x8000000ull));
++    const f64 r = cpu->fpr[a] * cv;
++    if (!ppc_f64_finite_fast(r))
++        return false;
++    const f32 value = (f32)r;
++    cpu->fpr[d] = (f64)value;
++    cpu->ps1[d] = (f64)value;
++    cpu->fpscr &= ~0x00060000u;
++    ppc_set_fprf_fast(cpu, ppc_classify_f32_fast(value));
++    return true;
++}
++
++static GXRUNTIME_PS_INLINE bool ppc_fadd_fast(CPUState* cpu, u8 d, u8 a, u8 b) {
++    const f64 r = cpu->fpr[a] + cpu->fpr[b];
++    if (!ppc_f64_finite_fast(r))
++        return false;
++    cpu->fpr[d] = r;
++    ppc_set_fprf_fast(cpu, ppc_classify_f64_fast(r));
++    return true;
++}
++
++static GXRUNTIME_PS_INLINE bool ppc_fsub_fast(CPUState* cpu, u8 d, u8 a, u8 b) {
++    const f64 r = cpu->fpr[a] - cpu->fpr[b];
++    if (!ppc_f64_finite_fast(r))
++        return false;
++    cpu->fpr[d] = r;
++    ppc_set_fprf_fast(cpu, ppc_classify_f64_fast(r));
++    return true;
++}
++
++static GXRUNTIME_PS_INLINE bool ppc_fmul_fast(CPUState* cpu, u8 d, u8 a, u8 c) {
++    const f64 r = cpu->fpr[a] * cpu->fpr[c];
++    if (!ppc_f64_finite_fast(r))
++        return false;
++    cpu->fpr[d] = r;
++    cpu->fpscr &= ~0x00060000u;
++    ppc_set_fprf_fast(cpu, ppc_classify_f64_fast(r));
++    return true;
++}
++
++static GXRUNTIME_PS_INLINE bool ppc_ps_add_fast(CPUState* cpu, u8 d, u8 a, u8 b) {
++    if (cpu->fpscr & 0x4u)
++        return false;
++    const f64 r0 = cpu->fpr[a] + cpu->fpr[b];
++    const f64 r1 = cpu->ps1[a] + cpu->ps1[b];
++    if (!ppc_f64_finite_fast(r0) || !ppc_f64_finite_fast(r1))
++        return false;
++    const f32 ps0 = (f32)r0;
++    const f32 ps1 = (f32)r1;
++    cpu->fpr[d] = (f64)ps0;
++    cpu->ps1[d] = (f64)ps1;
++    ppc_set_fprf_fast(cpu, ppc_classify_f32_fast(ps0));
++    return true;
++}
++
++static GXRUNTIME_PS_INLINE bool ppc_ps_sub_fast(CPUState* cpu, u8 d, u8 a, u8 b) {
++    if (cpu->fpscr & 0x4u)
++        return false;
++    const f64 r0 = cpu->fpr[a] - cpu->fpr[b];
++    const f64 r1 = cpu->ps1[a] - cpu->ps1[b];
++    if (!ppc_f64_finite_fast(r0) || !ppc_f64_finite_fast(r1))
++        return false;
++    const f32 ps0 = (f32)r0;
++    const f32 ps1 = (f32)r1;
++    cpu->fpr[d] = (f64)ps0;
++    cpu->ps1[d] = (f64)ps1;
++    ppc_set_fprf_fast(cpu, ppc_classify_f32_fast(ps0));
++    return true;
++}
++
++static GXRUNTIME_PS_INLINE bool ppc_ps_mul_fast(CPUState* cpu, u8 d, u8 a, u8 c) {
++    if (cpu->fpscr & 0x4u)
++        return false;
++    const u64 expmask = 0x7FF0000000000000ull;
++    const u64 fracmask = 0x000FFFFFFFFFFFFFull;
++    const u64 b0 = f64_bits(cpu->fpr[c]);
++    const u64 b1 = f64_bits(cpu->ps1[c]);
++    if (((b0 & expmask) == 0 && (b0 & fracmask) != 0) ||
++        ((b1 & expmask) == 0 && (b1 & fracmask) != 0))
++        return false;
++    const f64 c0 = f64_value((b0 & 0xFFFFFFFFF8000000ull) + (b0 & 0x8000000ull));
++    const f64 c1 = f64_value((b1 & 0xFFFFFFFFF8000000ull) + (b1 & 0x8000000ull));
++    const f64 r0 = cpu->fpr[a] * c0;
++    const f64 r1 = cpu->ps1[a] * c1;
++    if (!ppc_f64_finite_fast(r0) || !ppc_f64_finite_fast(r1))
++        return false;
++    const f32 ps0 = (f32)r0;
++    const f32 ps1 = (f32)r1;
++    cpu->fpr[d] = (f64)ps0;
++    cpu->ps1[d] = (f64)ps1;
++    ppc_set_fprf_fast(cpu, ppc_classify_f32_fast(ps0));
++    return true;
++}
++#undef GXRUNTIME_PS_INLINE
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.cpp
+index e3581cc938..3259c3ccba 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.cpp
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.cpp
+@@ -113,9 +113,22 @@ bool StaticRecompCore::IsModuleActive() const
+   return m_module_active;
+ }
+ 
++void StaticRecompCore::RefreshHostCallState()
++{
++  const u64 generation = m_module_source.host_call_generation ?
++                             m_module_source.host_call_generation(m_module_source.host_call_user) :
++                             0;
++  if (generation == m_host_call_generation)
++    return;
++  m_host_call_generation = generation;
++  const bool active = !m_module_source.host_call_active ||
++                      m_module_source.host_call_active(m_module_source.host_call_user);
++  m_guest.host_call = (active && m_module_source.host_call) ? HookHostCall : nullptr;
++}
++
+ bool StaticRecompCore::IsHostCallAddress(u32 address) const
+ {
+-  if (!m_module_source.host_call_contains)
++  if (!m_guest.host_call || !m_module_source.host_call_contains)
+     return false;
+   if (m_module_source.host_call_contains(address, m_module_source.host_call_user))
+     return true;
+@@ -175,8 +188,9 @@ void StaticRecompCore::Init()
+   m_guest.spr_write = HookSPRWrite;
+   m_guest.cache_control = HookCacheControl;
+   m_guest.instruction_fallback = HookInstructionFallback;
+-  m_guest.host_call = m_module_source.host_call ? HookHostCall : nullptr;
++  m_guest.host_call = nullptr;
+   m_guest.external_user_data = this;
++  RefreshHostCallState();
+ 
+   std::fprintf(stderr, "[staticrecomp] core init\n");
+ 
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h
+index d084fea634..f58c34e794 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h
+@@ -138,6 +138,7 @@ private:
+   void SyncIn();   // Dolphin PowerPCState -> m_guest
+   void SyncOut();  // m_guest -> Dolphin PowerPCState
+   void AdvanceGuestTimebase(u64 cpu_cycles);
++  void RefreshHostCallState();
+ 
+   // CPUState hooks (module -> chassis environment). `cpu->external_user_data`
+   // is the StaticRecompCore*.
+@@ -167,6 +168,7 @@ private:
+   bool m_module_active = false;
+   u32 m_host_call_passthrough_pc = 0;
+   bool m_host_call_passthrough = false;
++  u64 m_host_call_generation = ~u64{0};
+   std::unique_ptr<JitBase> m_fallback_jit;
+ 
+   u64 m_native_dispatches = 0;
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
+index d91ec2dc19..51cf4a024a 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
+@@ -119,6 +119,7 @@ void StaticRecompCore::Run()
+ 
+   while (*state_ptr == CPU::State::Running)
+   {
++    RefreshHostCallState();
+     core_timing.Advance();
+     const std::string current_game_id = SConfig::GetInstance().GetGameID();
+     m_module_active = m_module && (current_game_id.empty() || current_game_id == m_module->game_id);
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompModuleSource.h b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompModuleSource.h
+index 07e1385ae9..a4719bf3e9 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompModuleSource.h
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompModuleSource.h
+@@ -13,6 +13,8 @@ struct StaticRecompModuleSource
+   using HostCall = bool (*)(CPUState*, u32, void*);
+   using HostCallContains = bool (*)(u32, void*);
+   using HostCallRangeContains = bool (*)(u32, u32, void*);
++  using HostCallActive = bool (*)(void*);
++  using HostCallGeneration = u64 (*)(void*);
+ 
+   enum class Kind
+   {
+@@ -43,5 +45,7 @@ struct StaticRecompModuleSource
+   HostCall host_call = nullptr;
+   HostCallContains host_call_contains = nullptr;
+   HostCallRangeContains host_call_range_contains = nullptr;
++  HostCallActive host_call_active = nullptr;
++  HostCallGeneration host_call_generation = nullptr;
+   void* host_call_user = nullptr;
+ };
+diff --git a/module-template/CMakeLists.txt b/module-template/CMakeLists.txt
+index dac92e812d..ee112eb671 100644
+--- a/module-template/CMakeLists.txt
++++ b/module-template/CMakeLists.txt
+@@ -134,7 +134,7 @@ if(NOT RECOMPCORE_MODULE_OPT_LEVEL MATCHES "^[0-3]$")
+   message(FATAL_ERROR
+     "RECOMPCORE_MODULE_OPT_LEVEL must be one of 0, 1, 2, or 3")
+ endif()
+-if(RECOMPCORE_MODULE_ENABLE_IPO AND CMAKE_C_COMPILER_ID MATCHES "Clang")
++if(RECOMPCORE_MODULE_ENABLE_IPO AND (CMAKE_C_COMPILER_ID MATCHES "Clang" OR MSVC))
+   include(CheckIPOSupported)
+   # moderngekko-port configures with CMAKE_NINJA_FORCE_RESPONSE_FILE=1, which the
+   # module needs: it links thousands of chunk objects and the command line does
+@@ -163,7 +163,7 @@ if(MSVC)
+   if(RECOMPCORE_MODULE_OPT_LEVEL STREQUAL "0")
+     target_compile_options(${MODULE_NAME} PRIVATE /Od /fp:strict)
+   else()
+-    target_compile_options(${MODULE_NAME} PRIVATE /O2 /fp:strict)
++    target_compile_options(${MODULE_NAME} PRIVATE /O2 /Ob3 /fp:strict)
+   endif()
+ elseif(CMAKE_C_COMPILER_ID MATCHES "Clang")
+   target_compile_options(${MODULE_NAME} PRIVATE
