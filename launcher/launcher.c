@@ -348,8 +348,7 @@ static BOOL RunLogged(const WCHAR *application, WCHAR *commandLine,
 
     ZeroMemory(&si, sizeof(si));
     si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
+    si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdInput = (nulFile != INVALID_HANDLE_VALUE) ? nulFile : NULL;
     si.hStdOutput = logFile;
     si.hStdError = logFile;
@@ -652,8 +651,7 @@ static void StartBuild(void)
 
     ZeroMemory(&si, sizeof(si));
     si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
+    si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdInput = (nulFile != INVALID_HANDLE_VALUE) ? nulFile : NULL;
     si.hStdOutput = logFile;
     si.hStdError = logFile;
