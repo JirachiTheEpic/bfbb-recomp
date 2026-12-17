@@ -45,6 +45,10 @@ LLVM_CMAKE_ARG = $(if $(and $(filter llvm,$(BACKEND)),$(LLVM_DIR)),-DLLVM_DIR="$
 TOOLCHAIN ?= auto
 OPT_LEVEL ?=
 
+# Use O(1) chunk lookup for indirect branches in the generated C module.
+DOLRECOMP_DISPATCH_LOOKUP ?= indexed
+export DOLRECOMP_DISPATCH_LOOKUP
+
 # Extra flags for moderngekko-run. Examples:
 #   RUN_ARGS="--graphics OpenGL"
 #   RUN_ARGS="--graphics Vulkan"

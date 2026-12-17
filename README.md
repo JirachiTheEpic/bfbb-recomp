@@ -14,7 +14,7 @@ The project uses [DolRecomp](https://github.com/ExpansionPak/DolRecomp) for stat
 
 ## Status
 
-The project sets up the complete local pipeline: build the tools, extract the NTSC-U disc, verify the exact game build, recompile `main.dol`, compile the native module, and launch the game. It includes the game's default EFB copy fix, higher-resolution shadow fix, a default keyboard profile, automatic 16:9 widescreen, and a fast 60 FPS runtime mode.
+The project sets up the complete local pipeline: build the tools, extract the NTSC-U disc, verify the exact game build, recompile `main.dol`, compile the native module, and launch the game. It includes the game's default EFB copy fix, higher-resolution shadow fix, a default keyboard profile, automatic 16:9 widescreen, and a default static recompiled runtime.
 
 This is an early recompilation project. Expect scene-specific compatibility issues. The pipeline is set up so that game-specific fixes can be added as they are found. If a scene fails, keep the console output when reporting the problem.
 
@@ -95,7 +95,7 @@ The build fails with a clear error if the image is not `GQPE78` or if `sys/main.
 
 On the first play, `Spongebob.exe` unpacks `Game.iso` into `Spongebob\Game`. Later plays start at once. You can copy the whole `Spongebob` folder to another place and run `Spongebob.exe` from there.
 
-`Spongebob.exe` runs the game in 16:9 widescreen and uses the fast runtime core for 60 FPS by default. The build still compiles and packages the static recompiled game module.
+`Spongebob.exe` runs the game in 16:9 widescreen with the static recompiled game module as the default CPU core. The build compiles and packages the module from `main.dol`.
 
 The launcher uses Git Bash and the tools from the Quick start. To rebuild `launcher.exe` from source, run `make launcher` in Git Bash.
 
@@ -150,10 +150,11 @@ make llvm-run ISO=iso/bfbb.iso LLVM_DIR=/usr/lib/llvm-19/lib/cmake/llvm
 
 ## Performance
 
-The static recompiled module is CPU-limited in this game (about 20 to 30 FPS). `Spongebob.exe` therefore sets `MODERNGEKKO_STATICRECOMP=0` before it starts the game. This selects the fast Dolphin JIT core that is built into ModernGekko, which avoids the CPU limit of the static module and can run at 60 FPS. The static module is still built and packaged.
+`Spongebob.exe` uses the static recompiled game module by default. The module uses indexed chunk lookup (`DOLRECOMP_DISPATCH_LOOKUP=indexed`) for indirect branches, local loop dispatch, and direct cross-chunk calls. The default C backend is still slower than the Dolphin JIT core on some scenes, so FPS depends on your CPU.
 
-- Set `MODERNGEKKO_STATICRECOMP=1` in your environment before you start `Spongebob.exe` to use the static recompiled core.
+- Set `MODERNGEKKO_STATICRECOMP=0` before you start `Spongebob.exe` to use the built-in Dolphin JIT64 core instead.
 - Set `MODERNGEKKO_CACHE_AFFINITY=1` to pin the runtime to the cores with the largest shared cache. This can help some CPUs.
+- Set `TOOLCHAIN=clang OPT_LEVEL=3` when you run `make recompile` to build the module with Clang and thin LTO.
 
 ## Controls
 

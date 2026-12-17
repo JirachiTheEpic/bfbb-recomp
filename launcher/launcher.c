@@ -495,11 +495,10 @@ static int RunGameMode(void)
         WriteStamp(stampFile, stamp);
     }
 
-    /* Use the built-in JIT core by default so the game holds 60 FPS. The
-       recompiled module is still built and packaged. A user can set
-       MODERNGEKKO_STATICRECOMP=1 to use the static recompiled core instead. */
+    /* Use the static recompiled game module by default. Set
+       MODERNGEKKO_STATICRECOMP=0 before starting to select the JIT core. */
     if (GetEnvironmentVariableW(L"MODERNGEKKO_STATICRECOMP", NULL, 0) == 0)
-        SetEnvironmentVariableW(L"MODERNGEKKO_STATICRECOMP", L"0");
+        SetEnvironmentVariableW(L"MODERNGEKKO_STATICRECOMP", L"1");
 
     StringCchPrintfW(command, MAXP * 4, L"\"%s\" --game \"%s\"", runner, gameDir);
     if (!RunLogged(runner, command, dir, logPath, &code))
