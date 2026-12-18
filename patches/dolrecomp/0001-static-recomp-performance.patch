@@ -1,8 +1,50 @@
 diff --git a/src/backend/dispatch.c b/src/backend/dispatch.c
-index 14c7045..fee20b2 100644
+index 14c7045..2bdf536 100644
 --- a/src/backend/dispatch.c
 +++ b/src/backend/dispatch.c
-@@ -354,12 +354,12 @@ void emit_dispatch_helpers(FILE* out, const FunctionList* funcs, u32 entry_point
+@@ -243,6 +243,24 @@ static int emit_lookup_indexed(FILE* out, const FunctionList* funcs) {
+     }
+     fprintf(out, "};\n");
+ 
++    // Chunk strides are usually a power of two (4096 instructions = 0x4000
++    // bytes). Store the shift so the hot lookup does not run an integer divide.
++    fprintf(out,
++            "\nstatic const u8 dolrecomp_run_shift[DOLRECOMP_LOOKUP_RUNS] "
++            "DOLRECOMP_UNUSED = {\n");
++    for (u32 i = 0; i < run_count; i++) {
++        const FunctionRange* head = &sorted[run_first[i]];
++        const u32 stride = head->end - head->start;
++        u32 shift = 0xFFu;
++        if (stride && (stride & (stride - 1u)) == 0u) {
++            shift = 0;
++            while ((1u << shift) < stride)
++                shift++;
++        }
++        fprintf(out, "    %uu,\n", shift);
++    }
++    fprintf(out, "};\n");
++
+     fprintf(out,
+             "\nstatic const u32 dolrecomp_run_base[DOLRECOMP_LOOKUP_RUNS] "
+             "DOLRECOMP_UNUSED = {\n");
+@@ -285,9 +303,14 @@ static int emit_lookup_indexed(FILE* out, const FunctionList* funcs) {
+             "address < dolrecomp_run_start[run]) return NULL;\n");
+     fprintf(out, "    offset = address - dolrecomp_run_start[run];\n");
+     fprintf(out, "    if ((offset & 3u) != 0u) return NULL;\n");
++    fprintf(out, "    {\n");
++    fprintf(out, "        u32 shift = dolrecomp_run_shift[run];\n");
+     fprintf(out,
+-            "    return dolrecomp_run_chunks[dolrecomp_run_base[run] + "
+-            "offset / dolrecomp_run_stride[run]];\n");
++            "        u32 index = shift != 0xFFu ? (offset >> shift) : "
++            "offset / dolrecomp_run_stride[run];\n");
++    fprintf(out,
++            "        return dolrecomp_run_chunks[dolrecomp_run_base[run] + index];\n");
++    fprintf(out, "    }\n");
+     fprintf(out, "}\n");
+ 
+     printf("  dispatch lookup: indexed, %u chunks in %u runs, %u pages, "
+@@ -354,12 +377,12 @@ void emit_dispatch_helpers(FILE* out, const FunctionList* funcs, u32 entry_point
      fprintf(out, "    u32 alias;\n");
      fprintf(out, "    ctx->pc = address;\n");
      fprintf(out, "    if (dolrecomp_dispatch_replacement(ctx, address)) return 1;\n");
@@ -18,7 +60,7 @@ index 14c7045..fee20b2 100644
      fprintf(out, "    }\n");
      fprintf(out, "    return 0;\n");
 diff --git a/src/backend/emitter.c b/src/backend/emitter.c
-index 45c3286..4856fce 100644
+index 45c3286..746cb05 100644
 --- a/src/backend/emitter.c
 +++ b/src/backend/emitter.c
 @@ -365,7 +365,7 @@ static bool emit_cross_chunk_call(FILE* out, const PPCInst* inst,
@@ -49,7 +91,7 @@ index 45c3286..4856fce 100644
          "#endif\n"
          "\n"
          "/* Cross-chunk calls turn guest recursion into host recursion, and a\n"
-@@ -1094,17 +1103,35 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+@@ -1094,22 +1103,46 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
          break;
  
      case PPC_OP_FADDS:
@@ -88,7 +130,19 @@ index 45c3286..4856fce 100644
          if (inst->rc) emit_set_cr1_from_fpscr(out);
          break;
  
-@@ -1136,17 +1163,35 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+     case PPC_OP_FDIVS:
+-        fprintf(out, "    ppc_fdivs(ctx, %u, %u, %u);\n", inst->rD, inst->rA, inst->rB);
++        fprintf(out,
++                "#if defined(GXRUNTIME_FP_FAST)\n"
++                "    if (!ppc_fdivs_fast(ctx, %u, %u, %u))\n"
++                "#endif\n"
++                "    ppc_fdivs(ctx, %u, %u, %u);\n",
++                inst->rD, inst->rA, inst->rB,
++                inst->rD, inst->rA, inst->rB);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+ 
+@@ -1136,22 +1169,46 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
      }
  
      case PPC_OP_FADD:
@@ -127,7 +181,58 @@ index 45c3286..4856fce 100644
          if (inst->rc) emit_set_cr1_from_fpscr(out);
          break;
  
-@@ -1277,19 +1322,34 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+     case PPC_OP_FDIV:
+-        fprintf(out, "    ppc_fdiv(ctx, %u, %u, %u);\n", inst->rD, inst->rA, inst->rB);
++        fprintf(out,
++                "#if defined(GXRUNTIME_FP_FAST)\n"
++                "    if (!ppc_fdiv_fast(ctx, %u, %u, %u))\n"
++                "#endif\n"
++                "    ppc_fdiv(ctx, %u, %u, %u);\n",
++                inst->rD, inst->rA, inst->rB,
++                inst->rD, inst->rA, inst->rB);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+ 
+@@ -1178,9 +1235,22 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+     }
+ 
+     case PPC_OP_FCTIW:
++        fprintf(out, "    { u64 result; if (ppc_fctiw(ctx, ctx->fpr[%u], false, &result)) ctx->fpr[%u] = dolrecomp_f64_from_bits(result); }\n",
++                inst->rB, inst->rD);
++        if (inst->rc) emit_set_cr1_from_fpscr(out);
++        break;
++
+     case PPC_OP_FCTIWZ:
+-        fprintf(out, "    { u64 result; if (ppc_fctiw(ctx, ctx->fpr[%u], %s, &result)) ctx->fpr[%u] = dolrecomp_f64_from_bits(result); }\n",
+-                inst->rB, inst->op == PPC_OP_FCTIWZ ? "true" : "false", inst->rD);
++        fprintf(out,
++                "#if defined(GXRUNTIME_FP_FAST)\n"
++                "    if (!ppc_fctiwz_fast(ctx, %u, %u)) {\n"
++                "#endif\n"
++                "        u64 result;\n"
++                "        if (ppc_fctiw(ctx, ctx->fpr[%u], true, &result)) ctx->fpr[%u] = dolrecomp_f64_from_bits(result);\n"
++                "#if defined(GXRUNTIME_FP_FAST)\n"
++                "    }\n"
++                "#endif\n",
++                inst->rD, inst->rB, inst->rB, inst->rD);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+ 
+@@ -1208,7 +1278,12 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+         break;
+ 
+     case PPC_OP_FRSP:
+-        fprintf(out, "    ppc_frsp(ctx, %u, %u);\n", inst->rD, inst->rB);
++        fprintf(out,
++                "#if defined(GXRUNTIME_FP_FAST)\n"
++                "    if (!ppc_frsp_fast(ctx, %u, %u))\n"
++                "#endif\n"
++                "    ppc_frsp(ctx, %u, %u);\n",
++                inst->rD, inst->rB, inst->rD, inst->rB);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+ 
+@@ -1277,25 +1352,45 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
          break;
  
      case PPC_OP_PS_ADD:
@@ -165,7 +270,124 @@ index 45c3286..4856fce 100644
                  inst->rD, inst->rA, inst->rC);
          if (inst->rc) emit_set_cr1_from_fpscr(out);
          break;
-@@ -1887,7 +1947,7 @@ static void emit_counted_loop(FILE* out, const PPCInst* insts,
+ 
+     case PPC_OP_PS_DIV:
+-        fprintf(out, "    ppc_ps_div_op(ctx, %u, %u, %u);\n",
++        fprintf(out,
++                "#if defined(GXRUNTIME_FP_FAST)\n"
++                "    if (!ppc_ps_div_fast(ctx, %u, %u, %u))\n"
++                "#endif\n"
++                "    ppc_ps_div_op(ctx, %u, %u, %u);\n",
++                inst->rD, inst->rA, inst->rB,
+                 inst->rD, inst->rA, inst->rB);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+@@ -1313,15 +1408,23 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+     case PPC_OP_PS_MADD:
+     case PPC_OP_PS_MSUB:
+     case PPC_OP_PS_NMADD:
+-    case PPC_OP_PS_NMSUB:
+-        fprintf(out, "    ppc_ps_madd_op(ctx, %u, %u, %u, %u, %s, %s);\n",
+-                inst->rD, inst->rA, inst->rC, inst->rB,
+-                (inst->op == PPC_OP_PS_MSUB || inst->op == PPC_OP_PS_NMSUB) ?
+-                    "true" : "false",
+-                (inst->op == PPC_OP_PS_NMADD || inst->op == PPC_OP_PS_NMSUB) ?
+-                    "true" : "false");
++    case PPC_OP_PS_NMSUB: {
++        const char* subtract =
++            (inst->op == PPC_OP_PS_MSUB || inst->op == PPC_OP_PS_NMSUB) ?
++                "true" : "false";
++        const char* negative =
++            (inst->op == PPC_OP_PS_NMADD || inst->op == PPC_OP_PS_NMSUB) ?
++                "true" : "false";
++        fprintf(out,
++                "#if defined(GXRUNTIME_FP_FAST)\n"
++                "    if (!ppc_ps_madd_fast(ctx, %u, %u, %u, %u, %s, %s))\n"
++                "#endif\n"
++                "    ppc_ps_madd_op(ctx, %u, %u, %u, %u, %s, %s);\n",
++                inst->rD, inst->rA, inst->rC, inst->rB, subtract, negative,
++                inst->rD, inst->rA, inst->rC, inst->rB, subtract, negative);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
++    }
+ 
+     case PPC_OP_PS_NEG:
+         fprintf(out, "    ctx->fpr[%u] = dolrecomp_ps_from_bits(dolrecomp_ps_to_bits(ctx->fpr[%u]) ^ 0x80000000u);\n",
+@@ -1354,37 +1457,67 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+         break;
+ 
+     case PPC_OP_PS_SUM0:
+-        fprintf(out, "    ppc_ps_sum0(ctx, %u, %u, %u, %u);\n",
++        fprintf(out,
++                "#if defined(GXRUNTIME_FP_FAST)\n"
++                "    if (!ppc_ps_sum0_fast(ctx, %u, %u, %u, %u))\n"
++                "#endif\n"
++                "    ppc_ps_sum0(ctx, %u, %u, %u, %u);\n",
++                inst->rD, inst->rA, inst->rC, inst->rB,
+                 inst->rD, inst->rA, inst->rC, inst->rB);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+ 
+     case PPC_OP_PS_SUM1:
+-        fprintf(out, "    ppc_ps_sum1(ctx, %u, %u, %u, %u);\n",
++        fprintf(out,
++                "#if defined(GXRUNTIME_FP_FAST)\n"
++                "    if (!ppc_ps_sum1_fast(ctx, %u, %u, %u, %u))\n"
++                "#endif\n"
++                "    ppc_ps_sum1(ctx, %u, %u, %u, %u);\n",
++                inst->rD, inst->rA, inst->rC, inst->rB,
+                 inst->rD, inst->rA, inst->rC, inst->rB);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+ 
+     case PPC_OP_PS_MULS0:
+-        fprintf(out, "    ppc_ps_muls0(ctx, %u, %u, %u);\n",
++        fprintf(out,
++                "#if defined(GXRUNTIME_FP_FAST)\n"
++                "    if (!ppc_ps_muls0_fast(ctx, %u, %u, %u))\n"
++                "#endif\n"
++                "    ppc_ps_muls0(ctx, %u, %u, %u);\n",
++                inst->rD, inst->rA, inst->rC,
+                 inst->rD, inst->rA, inst->rC);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+ 
+     case PPC_OP_PS_MULS1:
+-        fprintf(out, "    ppc_ps_muls1(ctx, %u, %u, %u);\n",
++        fprintf(out,
++                "#if defined(GXRUNTIME_FP_FAST)\n"
++                "    if (!ppc_ps_muls1_fast(ctx, %u, %u, %u))\n"
++                "#endif\n"
++                "    ppc_ps_muls1(ctx, %u, %u, %u);\n",
++                inst->rD, inst->rA, inst->rC,
+                 inst->rD, inst->rA, inst->rC);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+ 
+     case PPC_OP_PS_MADDS0:
+-        fprintf(out, "    ppc_ps_madds0(ctx, %u, %u, %u, %u);\n",
++        fprintf(out,
++                "#if defined(GXRUNTIME_FP_FAST)\n"
++                "    if (!ppc_ps_madds0_fast(ctx, %u, %u, %u, %u))\n"
++                "#endif\n"
++                "    ppc_ps_madds0(ctx, %u, %u, %u, %u);\n",
++                inst->rD, inst->rA, inst->rC, inst->rB,
+                 inst->rD, inst->rA, inst->rC, inst->rB);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+ 
+     case PPC_OP_PS_MADDS1:
+-        fprintf(out, "    ppc_ps_madds1(ctx, %u, %u, %u, %u);\n",
++        fprintf(out,
++                "#if defined(GXRUNTIME_FP_FAST)\n"
++                "    if (!ppc_ps_madds1_fast(ctx, %u, %u, %u, %u))\n"
++                "#endif\n"
++                "    ppc_ps_madds1(ctx, %u, %u, %u, %u);\n",
++                inst->rD, inst->rA, inst->rC, inst->rB,
+                 inst->rD, inst->rA, inst->rC, inst->rB);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+@@ -1887,7 +2020,7 @@ static void emit_counted_loop(FILE* out, const PPCInst* insts,
      u32 loop_address = insts[first].address;
      u32 continuation = insts[last].address + 4u;
  
@@ -174,7 +396,7 @@ index 45c3286..4856fce 100644
      fprintf(out, "label_%08X:\n", loop_address);
      fprintf(out, "    ctx->downcount -= %u;\n", cfg->block_cycles[first]);
      for (u32 i = first; i <= last; ++i) {
-@@ -1920,7 +1980,7 @@ bool emit_function(FILE* out, const PPCInst* insts, u32 count, u32 func_addr) {
+@@ -1920,7 +2053,7 @@ bool emit_function(FILE* out, const PPCInst* insts, u32 count, u32 func_addr) {
                                cfg.loop_ends[i]);
      }
  

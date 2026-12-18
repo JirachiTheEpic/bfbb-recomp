@@ -1,8 +1,15 @@
 diff --git a/GXRuntime/include/core/cpu.h b/GXRuntime/include/core/cpu.h
-index e242b00259..fb9a081cbf 100644
+index e242b00259..00b94c2e32 100644
 --- a/GXRuntime/include/core/cpu.h
 +++ b/GXRuntime/include/core/cpu.h
-@@ -9,10 +9,24 @@ extern "C" {
+@@ -3,16 +3,31 @@
+ #define DOLRECOMP_CPU_H
+ 
+ #include "types.h"
++#include <math.h>
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
  // more msvc shit fuck msvc
  #if defined(_MSC_VER)
  #define GXRUNTIME_ALWAYS_INLINE __forceinline
@@ -27,7 +34,7 @@ index e242b00259..fb9a081cbf 100644
  #endif
  
  // Minimal CPU support ABI for generated code and CPU tests.
-@@ -171,38 +185,38 @@ typedef void (*PPCMemWriteJournal)(u32 offset, u32 size, void* user);
+@@ -171,38 +186,38 @@ typedef void (*PPCMemWriteJournal)(u32 offset, u32 size, void* user);
  extern PPCMemWriteJournal g_mem_write_journal;
  extern void* g_mem_write_journal_user;
  
@@ -87,7 +94,7 @@ index e242b00259..fb9a081cbf 100644
          if (cpu->external_read)
              return cpu->external_read(cpu, addr, 8);
          return 0;
-@@ -210,23 +224,25 @@ static GXRUNTIME_ALWAYS_INLINE u64 mem_read64(CPUState* cpu, u32 addr) {
+@@ -210,23 +225,25 @@ static GXRUNTIME_ALWAYS_INLINE u64 mem_read64(CPUState* cpu, u32 addr) {
      return read_be64(ptr);
  }
  
@@ -119,7 +126,7 @@ index e242b00259..fb9a081cbf 100644
          if (cpu->external_read)
              return (u32)cpu->external_read(cpu, addr, 4);
          return 0;
-@@ -234,23 +250,25 @@ static GXRUNTIME_ALWAYS_INLINE u32 mem_read32(CPUState* cpu, u32 addr) {
+@@ -234,23 +251,25 @@ static GXRUNTIME_ALWAYS_INLINE u32 mem_read32(CPUState* cpu, u32 addr) {
      return read_be32(ptr);
  }
  
@@ -151,7 +158,7 @@ index e242b00259..fb9a081cbf 100644
          if (cpu->external_read)
              return (u16)cpu->external_read(cpu, addr, 2);
          return 0;
-@@ -258,23 +276,25 @@ static GXRUNTIME_ALWAYS_INLINE u16 mem_read16(CPUState* cpu, u32 addr) {
+@@ -258,23 +277,25 @@ static GXRUNTIME_ALWAYS_INLINE u16 mem_read16(CPUState* cpu, u32 addr) {
      return read_be16(ptr);
  }
  
@@ -183,7 +190,7 @@ index e242b00259..fb9a081cbf 100644
          if (cpu->external_read)
              return (u8)cpu->external_read(cpu, addr, 1);
          return 0;
-@@ -282,21 +302,26 @@ static GXRUNTIME_ALWAYS_INLINE u8 mem_read8(CPUState* cpu, u32 addr) {
+@@ -282,21 +303,26 @@ static GXRUNTIME_ALWAYS_INLINE u8 mem_read8(CPUState* cpu, u32 addr) {
      return *ptr;
  }
  
@@ -214,7 +221,7 @@ index e242b00259..fb9a081cbf 100644
  
  bool cpu_init(CPUState* cpu);
  void cpu_free(CPUState* cpu);
-@@ -453,6 +478,178 @@ void ppc_tlbie(CPUState* cpu, u32 ea, u32 cia);
+@@ -453,6 +479,459 @@ void ppc_tlbie(CPUState* cpu, u32 ea, u32 cia);
  void ppc_fpscr_updated(CPUState* cpu);
  void ppc_memory_fence(void);
  
@@ -388,6 +395,287 @@ index e242b00259..fb9a081cbf 100644
 +    ppc_set_fprf_fast(cpu, ppc_classify_f32_fast(ps0));
 +    return true;
 +}
++
++// Paired-single multiply/sum/add and FRSP/FCTIWZ are also hot in Gekko vector
++// math. Keep the same finite-input contract as the helpers above: anything
++// unusual (NaN, infinity, denormals, NI, overflow) falls back to the exact
++// out-of-line implementation.
++static GXRUNTIME_PS_INLINE bool ppc_f64_single_value_fast(f64 value) {
++    const u64 bits = f64_bits(value);
++    const u64 exp = bits & 0x7FF0000000000000ull;
++    if (exp == 0x7FF0000000000000ull)
++        return false;
++    if (exp == 0 && (bits & 0x000FFFFFFFFFFFFFull) != 0)
++        return false;
++    // A valid f32 value widened to f64 has its low 29 mantissa bits clear.
++    return (bits & 0x1FFFFFFFull) == 0;
++}
++
++static GXRUNTIME_PS_INLINE f64 ppc_force25bit_fast(f64 value) {
++    const u64 bits = f64_bits(value);
++    return f64_value((bits & 0xFFFFFFFFF8000000ull) + (bits & 0x08000000ull));
++}
++
++static GXRUNTIME_PS_INLINE bool ppc_ps_sum0_fast(CPUState* cpu, u8 d, u8 a, u8 c, u8 b) {
++    if (cpu->fpscr & 0x4u)
++        return false;
++    if (!ppc_f64_finite_fast(cpu->fpr[a]) || !ppc_f64_finite_fast(cpu->ps1[b]) ||
++        !ppc_f64_finite_fast(cpu->ps1[c]))
++        return false;
++    const f64 r = cpu->fpr[a] + cpu->ps1[b];
++    if (!ppc_f64_finite_fast(r))
++        return false;
++    const f32 ps0 = (f32)r;
++    const f32 ps1 = (f32)cpu->ps1[c];
++    cpu->fpr[d] = (f64)ps0;
++    cpu->ps1[d] = (f64)ps1;
++    ppc_set_fprf_fast(cpu, ppc_classify_f32_fast(ps0));
++    return true;
++}
++
++static GXRUNTIME_PS_INLINE bool ppc_ps_sum1_fast(CPUState* cpu, u8 d, u8 a, u8 c, u8 b) {
++    if (cpu->fpscr & 0x4u)
++        return false;
++    if (!ppc_f64_finite_fast(cpu->fpr[c]) || !ppc_f64_finite_fast(cpu->fpr[a]) ||
++        !ppc_f64_finite_fast(cpu->ps1[b]))
++        return false;
++    const f64 r = cpu->fpr[a] + cpu->ps1[b];
++    if (!ppc_f64_finite_fast(r))
++        return false;
++    const f32 ps0 = (f32)cpu->fpr[c];
++    const f32 ps1 = (f32)r;
++    cpu->fpr[d] = (f64)ps0;
++    cpu->ps1[d] = (f64)ps1;
++    ppc_set_fprf_fast(cpu, ppc_classify_f32_fast(ps1));
++    return true;
++}
++
++static GXRUNTIME_PS_INLINE bool ppc_ps_muls0_fast(CPUState* cpu, u8 d, u8 a, u8 c) {
++    if (cpu->fpscr & 0x4u)
++        return false;
++    const u64 cb = f64_bits(cpu->fpr[c]);
++    const u64 expmask = 0x7FF0000000000000ull;
++    const u64 fracmask = 0x000FFFFFFFFFFFFFull;
++    if ((cb & expmask) == 0 && (cb & fracmask) != 0)
++        return false;
++    const f64 cv = ppc_force25bit_fast(cpu->fpr[c]);
++    const f64 r0 = cpu->fpr[a] * cv;
++    const f64 r1 = cpu->ps1[a] * cv;
++    if (!ppc_f64_finite_fast(r0) || !ppc_f64_finite_fast(r1))
++        return false;
++    const f32 ps0 = (f32)r0;
++    const f32 ps1 = (f32)r1;
++    cpu->fpr[d] = (f64)ps0;
++    cpu->ps1[d] = (f64)ps1;
++    ppc_set_fprf_fast(cpu, ppc_classify_f32_fast(ps0));
++    return true;
++}
++
++static GXRUNTIME_PS_INLINE bool ppc_ps_muls1_fast(CPUState* cpu, u8 d, u8 a, u8 c) {
++    if (cpu->fpscr & 0x4u)
++        return false;
++    const u64 cb = f64_bits(cpu->ps1[c]);
++    const u64 expmask = 0x7FF0000000000000ull;
++    const u64 fracmask = 0x000FFFFFFFFFFFFFull;
++    if ((cb & expmask) == 0 && (cb & fracmask) != 0)
++        return false;
++    const f64 cv = ppc_force25bit_fast(cpu->ps1[c]);
++    const f64 r0 = cpu->fpr[a] * cv;
++    const f64 r1 = cpu->ps1[a] * cv;
++    if (!ppc_f64_finite_fast(r0) || !ppc_f64_finite_fast(r1))
++        return false;
++    const f32 ps0 = (f32)r0;
++    const f32 ps1 = (f32)r1;
++    cpu->fpr[d] = (f64)ps0;
++    cpu->ps1[d] = (f64)ps1;
++    ppc_set_fprf_fast(cpu, ppc_classify_f32_fast(ps0));
++    return true;
++}
++
++// a and c are f32 values, so a*c is exact in f64 (24+24 <= 53 bits).
++// TwoSum gives the exact residual of a*c + b, which replaces a libm fma()
++// call for the common single-precision case while keeping the tie fixup.
++static GXRUNTIME_PS_INLINE f64 ppc_ps_madd_lane_fast(f64 a, f64 c, f64 b, bool subtract) {
++    const f64 addend = subtract ? -b : b;
++    const f64 product = a * c;
++    f64 r = product + addend;
++    const u64 bits = f64_bits(r);
++    if ((bits & 0x000000001FFFFFFFull) == 0x0000000010000000ull) {
++        const f64 bb = r - product;
++        const f64 error = (product - (r - bb)) + (addend - bb);
++        if (error != 0.0) {
++            if ((error > 0.0) == (r > 0.0))
++                r = f64_value(bits + 1u);
++            else
++                r = f64_value(bits - 1u);
++        }
++    }
++    return r;
++}
++
++static GXRUNTIME_PS_INLINE bool ppc_ps_madd_fast(CPUState* cpu, u8 d, u8 a, u8 c, u8 b,
++                                                 bool subtract, bool negative) {
++    if (cpu->fpscr & 0x7u)
++        return false;
++    if (!ppc_f64_single_value_fast(cpu->fpr[a]) ||
++        !ppc_f64_single_value_fast(cpu->fpr[c]) ||
++        !ppc_f64_single_value_fast(cpu->fpr[b]) ||
++        !ppc_f64_single_value_fast(cpu->ps1[a]) ||
++        !ppc_f64_single_value_fast(cpu->ps1[c]) ||
++        !ppc_f64_single_value_fast(cpu->ps1[b]))
++        return false;
++    const f64 c0 = ppc_force25bit_fast(cpu->fpr[c]);
++    const f64 c1 = ppc_force25bit_fast(cpu->ps1[c]);
++    const f64 r0 = ppc_ps_madd_lane_fast(cpu->fpr[a], c0, cpu->fpr[b], subtract);
++    const f64 r1 = ppc_ps_madd_lane_fast(cpu->ps1[a], c1, cpu->ps1[b], subtract);
++    if (!ppc_f64_finite_fast(r0) || !ppc_f64_finite_fast(r1))
++        return false;
++    f32 ps0 = (f32)r0;
++    f32 ps1 = (f32)r1;
++    if (!ppc_f64_finite_fast((f64)ps0) || !ppc_f64_finite_fast((f64)ps1))
++        return false;
++    if (negative) {
++        ps0 = -ps0;
++        ps1 = -ps1;
++    }
++    cpu->fpr[d] = (f64)ps0;
++    cpu->ps1[d] = (f64)ps1;
++    ppc_set_fprf_fast(cpu, ppc_classify_f32_fast(ps0));
++    return true;
++}
++
++static GXRUNTIME_PS_INLINE bool ppc_ps_madds0_fast(CPUState* cpu, u8 d, u8 a, u8 c, u8 b) {
++    if (cpu->fpscr & 0x7u)
++        return false;
++    if (!ppc_f64_single_value_fast(cpu->fpr[a]) ||
++        !ppc_f64_single_value_fast(cpu->fpr[c]) ||
++        !ppc_f64_single_value_fast(cpu->fpr[b]) ||
++        !ppc_f64_single_value_fast(cpu->ps1[a]) ||
++        !ppc_f64_single_value_fast(cpu->ps1[b]))
++        return false;
++    const f64 c0 = ppc_force25bit_fast(cpu->fpr[c]);
++    const f64 r0 = ppc_ps_madd_lane_fast(cpu->fpr[a], c0, cpu->fpr[b], false);
++    const f64 r1 = ppc_ps_madd_lane_fast(cpu->ps1[a], c0, cpu->ps1[b], false);
++    if (!ppc_f64_finite_fast(r0) || !ppc_f64_finite_fast(r1))
++        return false;
++    const f32 ps0 = (f32)r0;
++    const f32 ps1 = (f32)r1;
++    if (!ppc_f64_finite_fast((f64)ps0) || !ppc_f64_finite_fast((f64)ps1))
++        return false;
++    cpu->fpr[d] = (f64)ps0;
++    cpu->ps1[d] = (f64)ps1;
++    ppc_set_fprf_fast(cpu, ppc_classify_f32_fast(ps0));
++    return true;
++}
++
++static GXRUNTIME_PS_INLINE bool ppc_ps_madds1_fast(CPUState* cpu, u8 d, u8 a, u8 c, u8 b) {
++    if (cpu->fpscr & 0x7u)
++        return false;
++    if (!ppc_f64_single_value_fast(cpu->fpr[a]) ||
++        !ppc_f64_single_value_fast(cpu->ps1[c]) ||
++        !ppc_f64_single_value_fast(cpu->fpr[b]) ||
++        !ppc_f64_single_value_fast(cpu->ps1[a]) ||
++        !ppc_f64_single_value_fast(cpu->ps1[b]))
++        return false;
++    const f64 c1 = ppc_force25bit_fast(cpu->ps1[c]);
++    const f64 r0 = ppc_ps_madd_lane_fast(cpu->fpr[a], c1, cpu->fpr[b], false);
++    const f64 r1 = ppc_ps_madd_lane_fast(cpu->ps1[a], c1, cpu->ps1[b], false);
++    if (!ppc_f64_finite_fast(r0) || !ppc_f64_finite_fast(r1))
++        return false;
++    const f32 ps0 = (f32)r0;
++    const f32 ps1 = (f32)r1;
++    if (!ppc_f64_finite_fast((f64)ps0) || !ppc_f64_finite_fast((f64)ps1))
++        return false;
++    cpu->fpr[d] = (f64)ps0;
++    cpu->ps1[d] = (f64)ps1;
++    ppc_set_fprf_fast(cpu, ppc_classify_f32_fast(ps0));
++    return true;
++}
++
++static GXRUNTIME_PS_INLINE bool ppc_ps_div_fast(CPUState* cpu, u8 d, u8 a, u8 b) {
++    if (cpu->fpscr & 0x4u)
++        return false;
++    const f64 r0 = cpu->fpr[a] / cpu->fpr[b];
++    const f64 r1 = cpu->ps1[a] / cpu->ps1[b];
++    if (!ppc_f64_finite_fast(r0) || !ppc_f64_finite_fast(r1))
++        return false;
++    const f32 ps0 = (f32)r0;
++    const f32 ps1 = (f32)r1;
++    cpu->fpr[d] = (f64)ps0;
++    cpu->ps1[d] = (f64)ps1;
++    ppc_set_fprf_fast(cpu, ppc_classify_f32_fast(ps0));
++    return true;
++}
++
++static GXRUNTIME_PS_INLINE bool ppc_fdivs_fast(CPUState* cpu, u8 d, u8 a, u8 b) {
++    if (cpu->fpscr & 0x4u)
++        return false;
++    const f64 r = cpu->fpr[a] / cpu->fpr[b];
++    if (!ppc_f64_finite_fast(r))
++        return false;
++    const f32 value = (f32)r;
++    cpu->fpr[d] = (f64)value;
++    cpu->ps1[d] = (f64)value;
++    ppc_set_fprf_fast(cpu, ppc_classify_f32_fast(value));
++    return true;
++}
++
++static GXRUNTIME_PS_INLINE bool ppc_fdiv_fast(CPUState* cpu, u8 d, u8 a, u8 b) {
++    const f64 r = cpu->fpr[a] / cpu->fpr[b];
++    if (!ppc_f64_finite_fast(r))
++        return false;
++    cpu->fpr[d] = r;
++    ppc_set_fprf_fast(cpu, ppc_classify_f64_fast(r));
++    return true;
++}
++
++static GXRUNTIME_PS_INLINE bool ppc_frsp_fast(CPUState* cpu, u8 d, u8 b) {
++    if (cpu->fpscr & 0x4u)
++        return false;
++    const f64 value = cpu->fpr[b];
++    if (!ppc_f64_finite_fast(value))
++        return false;
++    const f32 rounded = (f32)value;
++    if (!ppc_f64_finite_fast((f64)rounded))
++        return false;
++    if (value != (f64)rounded) {
++        if ((cpu->fpscr & 0x02000000u) == 0u)
++            cpu->fpscr |= 0x80000000u;
++        cpu->fpscr |= 0x02000000u | 0x00020000u;
++    } else {
++        cpu->fpscr &= ~0x00020000u;
++    }
++    cpu->fpscr = (cpu->fpscr & ~0x00040000u) |
++                 ((fabs((f64)rounded) > fabs(value)) ? 0x00040000u : 0u);
++    cpu->fpr[d] = (f64)rounded;
++    cpu->ps1[d] = (f64)rounded;
++    ppc_set_fprf_fast(cpu, ppc_classify_f32_fast(rounded));
++    return true;
++}
++
++static GXRUNTIME_PS_INLINE bool ppc_fctiwz_fast(CPUState* cpu, u8 d, u8 b) {
++    const f64 value = cpu->fpr[b];
++    if (!ppc_f64_finite_fast(value))
++        return false;
++    if (!(value >= -2147483648.0 && value < 2147483648.0))
++        return false;
++    const s32 result_s = (s32)value;
++    const f64 rounded = (f64)result_s;
++    cpu->fpscr &= ~0x00060000u;
++    if (rounded != value) {
++        if ((cpu->fpscr & 0x02000000u) == 0u)
++            cpu->fpscr |= 0x80000000u;
++        cpu->fpscr |= 0x02000000u | 0x00020000u;
++        if (fabs(rounded) > fabs(value))
++            cpu->fpscr |= 0x00040000u;
++    }
++    const u32 result = (u32)result_s;
++    u64 bits = 0xFFF8000000000000ull | (u64)result;
++    if (result == 0u && (f64_bits(value) >> 63) != 0ull)
++        bits |= 0x100000000ull;
++    cpu->fpr[d] = f64_value(bits);
++    return true;
++}
 +#undef GXRUNTIME_PS_INLINE
 +
  #ifdef __cplusplus
@@ -433,7 +721,7 @@ index e3581cc938..3259c3ccba 100644
    std::fprintf(stderr, "[staticrecomp] core init\n");
  
 diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h
-index d084fea634..f58c34e794 100644
+index d084fea634..c43cb4da1e 100644
 --- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h
 +++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore.h
 @@ -138,6 +138,7 @@ private:
@@ -452,6 +740,14 @@ index d084fea634..f58c34e794 100644
    std::unique_ptr<JitBase> m_fallback_jit;
  
    u64 m_native_dispatches = 0;
+@@ -174,6 +176,7 @@ private:
+   u64 m_native_exceptions = 0;
+   u64 m_hook_fallback_instructions = 0;
+   u64 m_timebase_cycle_remainder = 0;
++  u32 m_host_fp_mode = ~u32{0};
+   std::unordered_map<u32, u64> m_dispatch_samples;
+   u64 m_bursts = 0;          // SyncIn..SyncOut native runs (diagnostic)
+   u64 m_charged_cycles = 0;  // cycles flushed from module charges (diagnostic)
 diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
 index d91ec2dc19..51cf4a024a 100644
 --- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
@@ -464,6 +760,26 @@ index d91ec2dc19..51cf4a024a 100644
      core_timing.Advance();
      const std::string current_game_id = SConfig::GetInstance().GetGameID();
      m_module_active = m_module && (current_game_id.empty() || current_game_id == m_module->game_id);
+diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Sync.cpp b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Sync.cpp
+index e8d0287008..45e59623b6 100644
+--- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Sync.cpp
++++ b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompCore_Sync.cpp
+@@ -107,7 +107,14 @@ void StaticRecompCore::SyncOut()
+     ppc.msr.Hex = m_guest.msr;
+     power_pc.MSRUpdated();
+   }
+-  PowerPC::RoundingModeUpdated(ppc);
++  // RoundingModeUpdated rewrites the host MXCSR, which is serializing. Only
++  // do it when the guest RN/NI bits changed since the last SyncOut.
++  const u32 fp_mode = ppc.fpscr.Hex & 7u;
++  if (fp_mode != m_host_fp_mode)
++  {
++    m_host_fp_mode = fp_mode;
++    PowerPC::RoundingModeUpdated(ppc);
++  }
+ }
+ 
+ void StaticRecompCore::PropagateGuestMSR()
 diff --git a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompModuleSource.h b/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompModuleSource.h
 index 07e1385ae9..a4719bf3e9 100644
 --- a/Source/Core/Core/PowerPC/StaticRecomp/StaticRecompModuleSource.h
@@ -485,6 +801,103 @@ index 07e1385ae9..a4719bf3e9 100644
 +  HostCallGeneration host_call_generation = nullptr;
    void* host_call_user = nullptr;
  };
+diff --git a/Source/Core/DolphinNoGUI/PlatformWin32.cpp b/Source/Core/DolphinNoGUI/PlatformWin32.cpp
+index 3402fdae95..dd3b7d8fbc 100644
+--- a/Source/Core/DolphinNoGUI/PlatformWin32.cpp
++++ b/Source/Core/DolphinNoGUI/PlatformWin32.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "DolphinNoGUI/Platform.h"
+ 
++#include "Core/Config/GraphicsSettings.h"
+ #include "Core/Config/MainSettings.h"
+ #include "Core/Config/ConfigManager.h"
+ #include "Core/Core.h"
+@@ -26,6 +27,7 @@
+ #include <thread>
+ 
+ #include "VideoCommon/Present.h"
++#include "VideoCommon/VideoConfig.h"
+ #include "resource.h"
+ 
+ namespace
+@@ -36,6 +38,8 @@ constexpr UINT ID_SAVE_STATE = 41001;
+ constexpr UINT ID_PAUSE = 41002;
+ constexpr UINT ID_MUTE = 41003;
+ constexpr UINT ID_FULLSCREEN = 41004;
++constexpr UINT ID_UNCAPPED_FPS = 41005;
++constexpr UINT ID_WINDOW_RESOLUTION = 41006;
+ constexpr UINT ID_LOAD_STATE_FIRST = 41100;
+ constexpr UINT ID_LOAD_STATE_LAST = 41199;
+ 
+@@ -78,6 +82,7 @@ private:
+   std::time_t m_last_save_time{};
+   std::size_t m_save_sequence{};
+   bool m_fullscreen = false;
++  int m_saved_efb_scale = 3;
+   LONG m_windowed_style = 0;
+   RECT m_windowed_rect{};
+ 
+@@ -152,6 +157,8 @@ bool PlatformWin32::CreateMenus()
+   AppendMenuW(m_file_menu, MF_STRING, ID_PAUSE, L"&Pause");
+ 
+   AppendMenuW(m_view_menu, MF_STRING, ID_FULLSCREEN, L"&Fullscreen\tAlt+Enter");
++  AppendMenuW(m_view_menu, MF_STRING, ID_WINDOW_RESOLUTION, L"Render at &Window Resolution");
++  AppendMenuW(m_view_menu, MF_STRING, ID_UNCAPPED_FPS, L"&Uncap FPS");
+   AppendMenuW(m_view_menu, MF_STRING, ID_MUTE, L"&Mute Audio");
+ 
+   AppendMenuW(m_menu, MF_POPUP, reinterpret_cast<UINT_PTR>(m_file_menu), L"&File");
+@@ -178,6 +185,12 @@ void PlatformWin32::RefreshMenu(const HMENU menu)
+                       (Config::Get(Config::MAIN_AUDIO_MUTED) ? MF_CHECKED : MF_UNCHECKED));
+     CheckMenuItem(m_view_menu, ID_FULLSCREEN,
+                   MF_BYCOMMAND | (m_fullscreen ? MF_CHECKED : MF_UNCHECKED));
++    CheckMenuItem(m_view_menu, ID_WINDOW_RESOLUTION,
++                  MF_BYCOMMAND | ((Config::Get(Config::GFX_EFB_SCALE) ==
++                                   EFB_SCALE_AUTO_INTEGRAL) ?
++                                      MF_CHECKED : MF_UNCHECKED));
++    CheckMenuItem(m_view_menu, ID_UNCAPPED_FPS,
++                  MF_BYCOMMAND | (Core::GetIsThrottlerTempDisabled() ? MF_CHECKED : MF_UNCHECKED));
+     return;
+   }
+ 
+@@ -264,6 +277,9 @@ bool PlatformWin32::Init()
+ {
+   if (!RegisterRenderWindowClass() || !CreateRenderWindow() || !CreateMenus())
+     return false;
++  const int initial_scale = Config::Get(Config::GFX_EFB_SCALE);
++  if (initial_scale != EFB_SCALE_AUTO_INTEGRAL)
++    m_saved_efb_scale = std::clamp(initial_scale, 1, 12);
+ 
+   // TODO: Enter fullscreen if enabled.
+   if (Config::Get(Config::MAIN_FULLSCREEN))
+@@ -442,6 +458,27 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
+     {
+       platform->ToggleFullscreen();
+     }
++    else if (command == ID_WINDOW_RESOLUTION)
++    {
++      const int current_scale = Config::Get(Config::GFX_EFB_SCALE);
++      if (current_scale == EFB_SCALE_AUTO_INTEGRAL)
++      {
++        Config::SetCurrent(Config::GFX_EFB_SCALE, platform->m_saved_efb_scale);
++      }
++      else
++      {
++        platform->m_saved_efb_scale = std::clamp(current_scale, 1, 12);
++        Config::SetCurrent(Config::GFX_EFB_SCALE, EFB_SCALE_AUTO_INTEGRAL);
++      }
++    }
++    else if (command == ID_UNCAPPED_FPS)
++    {
++      Core::SetIsThrottlerTempDisabled(!Core::GetIsThrottlerTempDisabled());
++      // Re-run the config callback so VideoConfig recomputes VSyncActive
++      // (VSync is off while the throttler is disabled).
++      Config::SetCurrent(Config::MAIN_EMULATION_SPEED,
++                         Config::Get(Config::MAIN_EMULATION_SPEED));
++    }
+     else if (command >= ID_LOAD_STATE_FIRST && command <= ID_LOAD_STATE_LAST)
+     {
+       const std::size_t index = command - ID_LOAD_STATE_FIRST;
 diff --git a/module-template/CMakeLists.txt b/module-template/CMakeLists.txt
 index dac92e812d..ee112eb671 100644
 --- a/module-template/CMakeLists.txt

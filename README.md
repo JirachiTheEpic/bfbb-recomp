@@ -150,7 +150,7 @@ make llvm-run ISO=iso/bfbb.iso LLVM_DIR=/usr/lib/llvm-19/lib/cmake/llvm
 
 ## Performance
 
-`Spongebob.exe` uses the static recompiled game module by default. The module uses indexed chunk lookup (`DOLRECOMP_DISPATCH_LOOKUP=indexed`) for indirect branches, local loops with a 4096-cycle budget, direct cross-chunk calls, and direct host calls. Generated C functions are `restrict`-qualified so hot guest state stays in host registers across memory stores. The memory path checks GameCube MEM1 first, and common finite floating-point and paired-single add/sub/mul operations use inline fast paths with an exact fallback for special values. The module also skips mod interception checks when no mods are loaded, and builds with MSVC `/O2 /Ob3` and link-time optimization (IPO/LTCG) by default. The default C backend can still be slower than the Dolphin JIT core on some scenes, so FPS depends on your CPU.
+`Spongebob.exe` uses the static recompiled game module by default. The module uses indexed chunk lookup (`DOLRECOMP_DISPATCH_LOOKUP=indexed`) with shift-based stride lookup for indirect branches, local loops with a 4096-cycle budget, and direct host calls. Generated C functions are `restrict`-qualified so hot guest state stays in host registers across memory stores. The memory path checks GameCube MEM1 first, and common finite floating-point and paired-single add/sub/mul/div/sum/FMA and FRSP/FCTIWZ operations use inline fast paths with an exact fallback for special values. The module also skips mod interception checks when no mods are loaded, stores the host rounding mode only when it changes, and builds with MSVC `/O2 /Ob3` and link-time optimization (IPO/LTCG) by default. The default C backend can still be slower than the Dolphin JIT core on some scenes, so FPS depends on your CPU.
 
 - The first build after an update can take longer because LTO is enabled. Later builds reuse the cached module.
 - Set `MODERNGEKKO_STATICRECOMP=0` before you start `Spongebob.exe` to use the built-in Dolphin JIT64 core instead.
@@ -162,6 +162,11 @@ make llvm-run ISO=iso/bfbb.iso LLVM_DIR=/usr/lib/llvm-19/lib/cmake/llvm
 Click **Controls...** in `launcher.exe` or `Spongebob.exe` to set up Player 1 keyboard and controller controls. When you start `Spongebob.exe` directly, it shows a small menu with **Play** and **Controls...**. The setup window detects connected gamepads and lets you click any GameCube control, then press a key or a controller button. Press **Save and Close** to write the bindings to `GCPadNew.ini` in the user folder. Keyboard and controller bindings work at the same time.
 
 ModernGekko has no in-game controller setup screen. It reads bindings from `GCPadNew.ini` in the user folder.
+
+In the game window, the **View** menu has **Render at Window Resolution** and **Uncap FPS**:
+
+- **Render at Window Resolution** uses Dolphin's automatic integer EFB scale for the current window size, and updates when you resize the window. The launcher also offers **Window resolution** (`resolution=window` in `config.ini`).
+- **Uncap FPS** turns off the speed limiter and VSync, so the game runs as fast as the CPU allows. Battle for Bikini Bottom ties its game logic to the 60 Hz frame clock, so at higher FPS the game runs faster (fast-forward). True delta-time while keeping normal game speed is not possible for this frame-locked console game without game-specific code changes.
 
 `Spongebob.exe` and `make run` install a keyboard profile for player 1 if `GCPadNew.ini` does not exist yet:
 
@@ -189,8 +194,9 @@ The NTSC-U release needs a few settings that are included in this project:
 - [config/GQPE78.ini](config/GQPE78.ini) sets `CPUThread = False`, enables `VertexRounding`, and enables the `EFB Copy Fix`. The EFB fix prevents broken copies at resolutions above 1x, and vertex rounding fixes the shadows at those resolutions.
 - [config/GQPE78.ini](config/GQPE78.ini) also sets `AspectRatio = 1` (Force 16:9) and `wideScreenHack = True`, and enables the NTSC-U `16:9 Widescreen` Gecko code. The Widescreen Hack widens the 3D view without stretching it; the game HUD keeps its normal shape. The Gecko code fixes clipping at the edges of the wider view.
 - [patches/moderngekko/0001-support-byte-dol-patches.patch](patches/moderngekko/0001-support-byte-dol-patches.patch) adds `byte` patch support to `moderngekko-port`. Battle for Bikini Bottom's default `GQPE78.ini` uses `0x803CD04C:byte:0x00000000` for the EFB fix, which the pinned upstream tool rejects. `make moderngekko` applies this patch to `lib/ModernGekko` automatically.
-- `patches/recompcore/0001-static-recomp-performance.patch` adds the memory and floating-point fast paths, the host-call fast path, and module LTO settings to the nested `lib/ModernGekko/vendor/dolphin` tree.
-- `patches/dolrecomp/0001-static-recomp-performance.patch` adds `restrict`-qualified generated functions, the larger loop cycle budget, direct host calls, and inline paired-single/single/double add, sub, and mul fast paths to `lib/DolRecomp`.
+- `patches/recompcore/0001-static-recomp-performance.patch` adds the memory and floating-point fast paths, the host-call fast path, the Win32 View menu options, and module LTO settings to the nested `lib/ModernGekko/vendor/dolphin` tree.
+- `patches/dolrecomp/0001-static-recomp-performance.patch` adds `restrict`-qualified generated functions, the larger loop cycle budget, direct host calls, indexed dispatch shift lookup, and inline paired-single/single/double arithmetic fast paths to `lib/DolRecomp`.
+- `patches/moderngekko/0004-window-resolution-and-fps-menu.patch` adds the `resolution=window` option, launcher label, and module optimization revision bump to `lib/ModernGekko`.
 
 The upstream revisions are pinned as Git submodule commits. If `scripts/apply-patches.sh` reports a conflict, one of the submodule checkouts is not at the pinned revision or has local changes.
 
