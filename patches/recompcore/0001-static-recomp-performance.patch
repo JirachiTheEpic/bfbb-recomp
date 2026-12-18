@@ -507,3 +507,32 @@ index dac92e812d..ee112eb671 100644
    endif()
  elseif(CMAKE_C_COMPILER_ID MATCHES "Clang")
    target_compile_options(${MODULE_NAME} PRIVATE
+diff --git a/module-template/gen_module_tables.py b/module-template/gen_module_tables.py
+index baeffe2679..753697afe5 100644
+--- a/module-template/gen_module_tables.py
++++ b/module-template/gen_module_tables.py
+@@ -68,6 +68,24 @@ def main() -> int:
+     ):
+         start = int(base, 16)
+         code_ranges.add((start, start + int(span, 16)))
++    # Indexed dispatch emits run tables instead of inline address guards.
++    def parse_u32_array(name: str):
++        match = re.search(
++            r"\b" + re.escape(name) +
++            r"\s*\[[^\]]*\]\s*(?:DOLRECOMP_UNUSED\s*)?=\s*\{([^}]*)\}",
++            header,
++        )
++        if not match:
++            return None
++        return [
++            int(value.rstrip("u"), 16)
++            for value in re.findall(r"0x[0-9A-Fa-f]+u?", match.group(1))
++        ]
++
++    run_starts = parse_u32_array("dolrecomp_run_start")
++    run_ends = parse_u32_array("dolrecomp_run_end")
++    if run_starts is not None and run_ends is not None and len(run_starts) == len(run_ends):
++        code_ranges.update(zip(run_starts, run_ends))
+     if not code_ranges:
+         print("error: no coverage ranges found in", generated_h, file=sys.stderr)
+         return 1
