@@ -38,6 +38,7 @@ g*_recomp.*
 /.Spongebob.staging/
 /launcher.ini
 /launcher-build.log
+/launcher-install.log
 /launcher.obj
 /launcher.pdb
 

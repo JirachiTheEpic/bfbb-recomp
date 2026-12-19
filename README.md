@@ -18,6 +18,10 @@ The project sets up the complete local pipeline: build the tools, extract the NT
 
 This is an early recompilation project. Expect scene-specific compatibility issues. The pipeline is set up so that game-specific fixes can be added as they are found. If a scene fails, keep the console output when reporting the problem.
 
+## Release zip
+
+The Windows release zip contains `launcher.exe` and the source files it needs to build the game. It does not contain an ISO or game data. Extract the zip, then follow the Windows launcher steps below.
+
 ## Requirements
 
 A 64-bit computer with a 64-bit C and C++ compiler, CMake 3.20 or newer, Ninja, Git, Python 3, and GNU Make. The game module uses C11 and C++23.

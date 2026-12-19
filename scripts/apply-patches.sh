@@ -47,10 +47,39 @@ restore_tree() {
     fi
 }
 
+apply_snapshot() {
+    target=$1
+    patch_dir=$2
+    label=$3
+    marker="$target/.bfbb-patches-applied"
+
+    if [ -f "$marker" ]; then
+        echo "$label patches already applied."
+        return
+    fi
+
+    for patch in "$patch_dir"/*.patch; do
+        [ -f "$patch" ] || continue
+        name=$(basename -- "$patch")
+        if ! git -C "$target" apply --check "$patch" >/dev/null 2>&1; then
+            echo "error: cannot apply $name to $label." >&2
+            echo "The release source files may be modified or incomplete." >&2
+            exit 1
+        fi
+        git -C "$target" apply "$patch"
+        echo "Applied $label patch: $name"
+    done
+    : > "$marker"
+}
+
 apply_dir() {
     target=$1
     patch_dir=$2
     label=$3
+    if [ ! -e "$target/.git" ]; then
+        apply_snapshot "$target" "$patch_dir" "$label"
+        return
+    fi
     restore_tree "$target" "$label"
     for patch in "$patch_dir"/*.patch; do
         [ -f "$patch" ] || continue
