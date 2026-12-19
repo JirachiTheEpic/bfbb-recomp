@@ -32,8 +32,12 @@
 #define IDC_ISO_PATH 1004
 #define IDC_STATUS 1005
 #define IDC_CONTROLS 1006
+#define IDC_CORE_STATIC 1007
+#define IDC_CORE_JIT 1008
 #define IDC_PACKAGE_PLAY 1101
 #define IDC_PACKAGE_CONTROLS 1102
+#define IDC_PACKAGE_CORE_STATIC 1103
+#define IDC_PACKAGE_CORE_JIT 1104
 #define TIMER_BUILD 1
 
 static HINSTANCE g_instance;
@@ -56,6 +60,8 @@ static WCHAR g_iso[MAXP];
 static WCHAR g_logPath[MAXP];
 static HANDLE g_buildProcess;
 static BOOL g_building;
+static BOOL g_use_jit;
+static BOOL g_core_from_cmdline;
 static WCHAR g_lastStatus[512];
 
 static int S(int value)
@@ -93,6 +99,24 @@ static BOOL GetExecutableDirectory(WCHAR *dir, size_t count)
         return FALSE;
     *slash = L'\0';
     return TRUE;
+}
+
+static BOOL ReadCoreSetting(const WCHAR *dir)
+{
+    WCHAR iniPath[MAXP];
+    WCHAR value[32];
+
+    JoinPath(iniPath, MAXP, dir, L"launcher.ini");
+    GetPrivateProfileStringW(L"launcher", L"core", L"static", value, 32, iniPath);
+    return _wcsicmp(value, L"jit") == 0;
+}
+
+static void SaveCoreSetting(const WCHAR *dir, BOOL useJit)
+{
+    WCHAR iniPath[MAXP];
+
+    JoinPath(iniPath, MAXP, dir, L"launcher.ini");
+    WritePrivateProfileStringW(L"launcher", L"core", useJit ? L"jit" : L"static", iniPath);
 }
 
 static void ShowError(HWND owner, const WCHAR *text)
@@ -426,6 +450,8 @@ static int RunGameMode(void)
         ShowError(NULL, L"Could not find the Spongebob folder.");
         return 1;
     }
+    if (!g_core_from_cmdline)
+        g_use_jit = ReadCoreSetting(dir);
 
     JoinPath(runner, MAXP, dir, L"moderngekko-run.exe");
     JoinPath(module, MAXP, dir, L"gGQPE78_recomp.dll");
@@ -495,10 +521,10 @@ static int RunGameMode(void)
         WriteStamp(stampFile, stamp);
     }
 
-    /* Use the static recompiled game module by default. Set
-       MODERNGEKKO_STATICRECOMP=0 before starting to select the JIT core. */
+    /* Use the selected core. The static recompiled module is the default.
+       MODERNGEKKO_STATICRECOMP=0 selects the JIT core in moderngekko-run. */
     if (GetEnvironmentVariableW(L"MODERNGEKKO_STATICRECOMP", NULL, 0) == 0)
-        SetEnvironmentVariableW(L"MODERNGEKKO_STATICRECOMP", L"1");
+        SetEnvironmentVariableW(L"MODERNGEKKO_STATICRECOMP", g_use_jit ? L"0" : L"1");
 
     StringCchPrintfW(command, MAXP * 4, L"\"%s\" --game \"%s\"", runner, gameDir);
     if (!RunLogged(runner, command, dir, logPath, &code))
@@ -793,7 +819,10 @@ static void PlayGame(void)
         ShowError(g_hwnd, L"There is no Spongebob.exe yet.\n\nSelect your ISO, then click Build first.");
         return;
     }
-    result = ShellExecuteW(g_hwnd, L"open", packageExe, L"--play", packageDir, SW_SHOWNORMAL);
+    SetEnvironmentVariableW(L"MODERNGEKKO_STATICRECOMP", g_use_jit ? L"0" : L"1");
+    result = ShellExecuteW(g_hwnd, L"open", packageExe,
+                           g_use_jit ? L"--play --jit" : L"--play --static",
+                           packageDir, SW_SHOWNORMAL);
     if ((INT_PTR)result <= 32)
         ShowError(g_hwnd, L"Could not start Spongebob.exe.");
 }
@@ -901,8 +930,18 @@ static void CreateControls(HWND hwnd)
     MakeStatic(hwnd, L"First build unpacks the disc, builds the game, and saves Spongebob.exe with Game.iso.",
                28, 282, 604, 20, g_fontSmall, SS_LEFT | SS_SIMPLE);
 
+    MakeStatic(hwnd, L"Game core (CPU)", 28, 318, 604, 20, g_fontBold, SS_LEFT | SS_SIMPLE);
+    MakeButton(hwnd, L"Static recompiled module", IDC_CORE_STATIC, 28, 342, 250, 28,
+               BS_AUTORADIOBUTTON | WS_GROUP);
+    MakeButton(hwnd, L"JIT core", IDC_CORE_JIT, 300, 342, 160, 28, BS_AUTORADIOBUTTON);
+    MakeStatic(hwnd, L"Static is the default. JIT can be faster at higher resolution.",
+               28, 380, 604, 20, g_fontSmall, SS_LEFT | SS_SIMPLE);
+
     JoinPath(iniPath, MAXP, g_root, L"launcher.ini");
     GetPrivateProfileStringW(L"launcher", L"iso", L"", g_iso, MAXP, iniPath);
+    g_use_jit = ReadCoreSetting(g_root);
+    CheckDlgButton(hwnd, IDC_CORE_STATIC, g_use_jit ? BST_UNCHECKED : BST_CHECKED);
+    CheckDlgButton(hwnd, IDC_CORE_JIT, g_use_jit ? BST_CHECKED : BST_UNCHECKED);
     UpdateIsoLabel();
     RefreshReadyStatus();
     SetFocus(g_iso[0] != L'\0' ? g_btnPlay : g_btnSelect);
@@ -924,6 +963,15 @@ static LRESULT CALLBACK PackageWndProc(HWND hwnd, UINT message, WPARAM wParam, L
         MakeButton(hwnd, L"Play", IDC_PACKAGE_PLAY, 24, 88, 140, 40, BS_DEFPUSHBUTTON);
         MakeButton(hwnd, L"Controls...", IDC_PACKAGE_CONTROLS, 176, 88, 140, 40, BS_PUSHBUTTON);
         MakeButton(hwnd, L"Close", IDCANCEL, 328, 88, 100, 40, BS_PUSHBUTTON);
+        MakeStatic(hwnd, L"Game core (CPU)", 24, 148, 412, 20, g_fontBold, SS_LEFT | SS_SIMPLE);
+        MakeButton(hwnd, L"Static recompiled module", IDC_PACKAGE_CORE_STATIC, 24, 172, 220, 28,
+                   BS_AUTORADIOBUTTON | WS_GROUP);
+        MakeButton(hwnd, L"JIT core", IDC_PACKAGE_CORE_JIT, 256, 172, 150, 28,
+                   BS_AUTORADIOBUTTON);
+        CheckDlgButton(hwnd, IDC_PACKAGE_CORE_STATIC,
+                       g_use_jit ? BST_UNCHECKED : BST_CHECKED);
+        CheckDlgButton(hwnd, IDC_PACKAGE_CORE_JIT,
+                       g_use_jit ? BST_CHECKED : BST_UNCHECKED);
         return 0;
 
     case WM_CTLCOLORSTATIC:
@@ -943,6 +991,11 @@ static LRESULT CALLBACK PackageWndProc(HWND hwnd, UINT message, WPARAM wParam, L
                 break;
             case IDC_PACKAGE_CONTROLS:
                 OpenControlsSetup(hwnd);
+                break;
+            case IDC_PACKAGE_CORE_STATIC:
+            case IDC_PACKAGE_CORE_JIT:
+                g_use_jit = (LOWORD(wParam) == IDC_PACKAGE_CORE_JIT);
+                SaveCoreSetting(g_root, g_use_jit);
                 break;
             case IDCANCEL:
                 DestroyWindow(hwnd);
@@ -996,6 +1049,7 @@ static int RunPackageMenu(HINSTANCE instance)
     g_bgBrush = CreateSolidBrush(g_bgColor);
     if (!GetExecutableDirectory(g_root, MAXP))
         return 1;
+    g_use_jit = ReadCoreSetting(g_root);
 
     ZeroMemory(&wc, sizeof(wc));
     wc.cbSize = sizeof(wc);
@@ -1012,7 +1066,7 @@ static int RunPackageMenu(HINSTANCE instance)
     rc.left = 0;
     rc.top = 0;
     rc.right = S(460);
-    rc.bottom = S(150);
+    rc.bottom = S(230);
     AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE, 0);
     width = rc.right - rc.left;
     height = rc.bottom - rc.top;
@@ -1067,6 +1121,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
                 break;
             case IDC_CONTROLS:
                 OpenControlsSetup(hwnd);
+                break;
+            case IDC_CORE_STATIC:
+            case IDC_CORE_JIT:
+                g_use_jit = (LOWORD(wParam) == IDC_CORE_JIT);
+                SaveCoreSetting(g_root, g_use_jit);
                 break;
             case IDC_PLAY:
                 PlayGame();
@@ -1163,7 +1222,7 @@ static int RunLauncher(HINSTANCE instance)
     rc.left = 0;
     rc.top = 0;
     rc.right = S(660);
-    rc.bottom = S(320);
+    rc.bottom = S(410);
     AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
     width = rc.right - rc.left;
     height = rc.bottom - rc.top;
@@ -1216,6 +1275,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
                 {
                     if (wcscmp(argv[i], L"--play") == 0)
                         playDirect = TRUE;
+                    else if (wcscmp(argv[i], L"--jit") == 0)
+                    {
+                        g_use_jit = TRUE;
+                        g_core_from_cmdline = TRUE;
+                    }
+                    else if (wcscmp(argv[i], L"--static") == 0)
+                    {
+                        g_use_jit = FALSE;
+                        g_core_from_cmdline = TRUE;
+                    }
                 }
                 LocalFree(argv);
             }

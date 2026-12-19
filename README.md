@@ -99,6 +99,13 @@ On the first play, `Spongebob.exe` unpacks `Game.iso` into `Spongebob\Game`. Lat
 
 The launcher uses Git Bash and the tools from the Quick start. To rebuild `launcher.exe` from source, run `make launcher` in Git Bash.
 
+Both `launcher.exe` and `Spongebob.exe` have a **Game core (CPU)** option:
+
+- **Static recompiled module** is the default. It uses the static game module in `Spongebob`.
+- **JIT core** uses Dolphin's JIT core instead of the static game module. It can be faster at higher render resolution on some computers.
+
+The choice is saved in `launcher.ini` in the same folder.
+
 ## What each step does
 
 | Step | Where it goes | What happens |
@@ -153,7 +160,7 @@ make llvm-run ISO=iso/bfbb.iso LLVM_DIR=/usr/lib/llvm-19/lib/cmake/llvm
 `Spongebob.exe` uses the static recompiled game module by default. The module uses indexed chunk lookup (`DOLRECOMP_DISPATCH_LOOKUP=indexed`) with shift-based stride lookup for indirect branches, local loops with a 4096-cycle budget, and direct host calls. Generated C functions are `restrict`-qualified so hot guest state stays in host registers across memory stores. The memory path checks GameCube MEM1 first, and common finite floating-point and paired-single add/sub/mul/div/sum/FMA and FRSP/FCTIWZ operations use inline fast paths with an exact fallback for special values. The module also skips mod interception checks when no mods are loaded, stores the host rounding mode only when it changes, and builds with MSVC `/O2 /Ob3` and link-time optimization (IPO/LTCG) by default. The default C backend can still be slower than the Dolphin JIT core on some scenes, so FPS depends on your CPU.
 
 - The first build after an update can take longer because LTO is enabled. Later builds reuse the cached module.
-- Set `MODERNGEKKO_STATICRECOMP=0` before you start `Spongebob.exe` to use the built-in Dolphin JIT64 core instead.
+- Set `MODERNGEKKO_STATICRECOMP=0` before you start `Spongebob.exe` to use the built-in Dolphin JIT64 core instead. The **Game core (CPU)** option in the launcher does the same without an environment variable.
 - Set `MODERNGEKKO_CACHE_AFFINITY=1` to pin the runtime to the cores with the largest shared cache. This can help some CPUs.
 - Set `TOOLCHAIN=clang OPT_LEVEL=3` when you run `make recompile` to build the module with Clang and thin LTO.
 
