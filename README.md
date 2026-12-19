@@ -83,9 +83,10 @@ The build fails with a clear error if the image is not `GQPE78` or if `sys/main.
 `launcher.exe` in the project folder gives you buttons instead of make commands.
 
 1. Double-click `launcher.exe`.
-2. Click **Select ISO...** and pick your NTSC-U Battle for Bikini Bottom ISO.
-3. Click **Build**. The first build can take several minutes.
-4. Click **Play**.
+2. If the build tools are missing, click **Install Requirements**. It uses winget to install Git for Windows, Python 3, CMake, Ninja, GNU Make, and Visual Studio 2022 Build Tools with the C++ workload. It needs internet and may show Windows permission prompts. Visual Studio is large and can take 10-20 minutes. The log is `launcher-install.log`.
+3. Click **Select ISO...** and pick your NTSC-U Battle for Bikini Bottom ISO.
+4. Click **Build**. The first build can take several minutes.
+5. Click **Play**.
 
 **Build** saves the finished game in the `Spongebob` folder next to `launcher.exe`:
 

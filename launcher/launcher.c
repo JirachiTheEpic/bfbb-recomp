@@ -19,6 +19,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <strsafe.h>
+#include <winreg.h>
 #include <wchar.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,11 +35,13 @@
 #define IDC_CONTROLS 1006
 #define IDC_CORE_STATIC 1007
 #define IDC_CORE_JIT 1008
+#define IDC_INSTALL 1009
 #define IDC_PACKAGE_PLAY 1101
 #define IDC_PACKAGE_CONTROLS 1102
 #define IDC_PACKAGE_CORE_STATIC 1103
 #define IDC_PACKAGE_CORE_JIT 1104
 #define TIMER_BUILD 1
+#define TIMER_INSTALL 2
 
 static HINSTANCE g_instance;
 static HWND g_hwnd;
@@ -47,6 +50,7 @@ static HWND g_status;
 static HWND g_btnSelect;
 static HWND g_btnBuild;
 static HWND g_btnPlay;
+static HWND g_btnInstall;
 static HFONT g_fontTitle;
 static HFONT g_fontSubtitle;
 static HFONT g_fontNormal;
@@ -59,7 +63,10 @@ static WCHAR g_root[MAXP];
 static WCHAR g_iso[MAXP];
 static WCHAR g_logPath[MAXP];
 static HANDLE g_buildProcess;
+static HANDLE g_installProcess;
 static BOOL g_building;
+static BOOL g_installing;
+static WCHAR g_installLogPath[MAXP];
 static BOOL g_use_jit;
 static BOOL g_core_from_cmdline;
 static WCHAR g_lastStatus[512];
@@ -203,6 +210,98 @@ static BOOL DetectGitShell(WCHAR *out, size_t count)
     if (SearchPathW(NULL, L"sh.exe", NULL, (DWORD)count, out, NULL) > 0)
         return TRUE;
     return FALSE;
+}
+
+static BOOL DetectPowerShell(WCHAR *out, size_t count)
+{
+    WCHAR systemDir[MAXP];
+    WCHAR candidate[MAXP];
+
+    if (GetEnvironmentVariableW(L"SystemRoot", systemDir, MAXP) > 0)
+    {
+        StringCchPrintfW(candidate, MAXP,
+                         L"%s\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", systemDir);
+        if (FileExists(candidate))
+        {
+            CopyString(out, count, candidate);
+            return TRUE;
+        }
+    }
+    if (FileExists(L"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"))
+    {
+        CopyString(out, count, L"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+        return TRUE;
+    }
+    if (SearchPathW(NULL, L"powershell.exe", NULL, (DWORD)count, out, NULL) > 0)
+        return TRUE;
+    return FALSE;
+}
+
+static void AppendRegistryPath(HKEY root, const WCHAR *subKey, WCHAR *out, size_t outCount)
+{
+    HKEY key;
+    DWORD type = 0;
+    DWORD bytes = 32768 * sizeof(WCHAR);
+    WCHAR *value = (WCHAR *)malloc(32768 * sizeof(WCHAR));
+    WCHAR *expanded = (WCHAR *)malloc(65536 * sizeof(WCHAR));
+
+    if (!value || !expanded)
+    {
+        free(value);
+        free(expanded);
+        return;
+    }
+    value[0] = L'\0';
+    if (RegOpenKeyExW(root, subKey, 0, KEY_READ, &key) == ERROR_SUCCESS)
+    {
+        if (RegQueryValueExW(key, L"Path", NULL, &type, (LPBYTE)value, &bytes) == ERROR_SUCCESS &&
+            (type == REG_SZ || type == REG_EXPAND_SZ))
+        {
+            value[32767] = L'\0';
+            if (ExpandEnvironmentStringsW(value, expanded, 65536) > 0)
+            {
+                if (out[0] != L'\0')
+                    StringCchCatW(out, outCount, L";");
+                StringCchCatW(out, outCount, expanded);
+            }
+        }
+        RegCloseKey(key);
+    }
+    free(value);
+    free(expanded);
+}
+
+/* Reload PATH from the registry so the build can use newly installed tools. */
+static void RefreshEnvironmentPath(void)
+{
+    WCHAR *combined = (WCHAR *)malloc(131072 * sizeof(WCHAR));
+    WCHAR local[MAXP];
+    WCHAR links[MAXP];
+    DWORD attrs;
+
+    if (!combined)
+        return;
+    combined[0] = L'\0';
+    AppendRegistryPath(HKEY_LOCAL_MACHINE,
+                       L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
+                       combined, 131072);
+    AppendRegistryPath(HKEY_CURRENT_USER, L"Environment", combined, 131072);
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAXP) > 0)
+    {
+        StringCchPrintfW(links, MAXP, L"%s\\Microsoft\\WinGet\\Links", local);
+        attrs = GetFileAttributesW(links);
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY))
+        {
+            if (combined[0] != L'\0')
+                StringCchCatW(combined, 131072, L";");
+            StringCchCatW(combined, 131072, links);
+        }
+    }
+    if (combined[0] != L'\0')
+        SetEnvironmentVariableW(L"PATH", combined);
+    free(combined);
+    SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"Environment",
+                        SMTO_ABORTIFHUNG, 5000, NULL);
 }
 
 /* Recursively delete a directory tree. Only used on the package Game folder. */
@@ -547,7 +646,7 @@ static int RunGameMode(void)
 /* launcher.exe mode                                                         */
 /* ------------------------------------------------------------------------- */
 
-static void UpdateBuildStatusFromLog(void)
+static void UpdateStatusFromLog(const WCHAR *logPath, const WCHAR *label)
 {
     WCHAR converted[512];
     WCHAR status[600];
@@ -560,7 +659,7 @@ static void UpdateBuildStatusFromLog(void)
     char *end;
     int wideLen;
 
-    file = CreateFileW(g_logPath, GENERIC_READ,
+    file = CreateFileW(logPath, GENERIC_READ,
                        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE)
@@ -598,7 +697,7 @@ static void UpdateBuildStatusFromLog(void)
     if (wcslen(converted) > 90)
         converted[90] = L'\0';
 
-    StringCchPrintfW(status, 600, L"Building: %s", converted);
+    StringCchPrintfW(status, 600, L"%s: %s", label, converted);
     if (wcscmp(status, g_lastStatus) != 0)
     {
         CopyString(g_lastStatus, 512, status);
@@ -606,10 +705,10 @@ static void UpdateBuildStatusFromLog(void)
     }
 }
 
-static void OpenBuildLog(void)
+static void OpenLogFile(const WCHAR *path)
 {
     WCHAR params[MAXP + 2];
-    StringCchPrintfW(params, MAXP + 2, L"\"%s\"", g_logPath);
+    StringCchPrintfW(params, MAXP + 2, L"\"%s\"", path);
     ShellExecuteW(g_hwnd, L"open", L"notepad.exe", params, NULL, SW_SHOWNORMAL);
 }
 
@@ -628,6 +727,7 @@ static void FinishBuild(DWORD code)
     EnableWindow(g_btnSelect, TRUE);
     EnableWindow(g_btnBuild, TRUE);
     EnableWindow(g_btnPlay, TRUE);
+    EnableWindow(g_btnInstall, TRUE);
 
     JoinPath(packageExe, MAXP, g_root, L"Spongebob\\Spongebob.exe");
     if (code == 0 && FileExists(packageExe))
@@ -647,7 +747,7 @@ static void FinishBuild(DWORD code)
                          L"Do you want to open the log?",
                          (unsigned long)code, g_logPath);
         if (MessageBoxW(g_hwnd, message, APP_TITLE, MB_YESNO | MB_ICONERROR) == IDYES)
-            OpenBuildLog();
+            OpenLogFile(g_logPath);
     }
 }
 
@@ -732,8 +832,127 @@ static void StartBuild(void)
     EnableWindow(g_btnSelect, FALSE);
     EnableWindow(g_btnBuild, FALSE);
     EnableWindow(g_btnPlay, FALSE);
+    EnableWindow(g_btnInstall, FALSE);
     SetWindowTextW(g_status, L"Building Spongebob.exe. This can take several minutes.");
     SetTimer(g_hwnd, TIMER_BUILD, 300, NULL);
+}
+
+static void FinishInstall(DWORD code)
+{
+    WCHAR message[MAXP];
+
+    KillTimer(g_hwnd, TIMER_INSTALL);
+    if (g_installProcess)
+    {
+        CloseHandle(g_installProcess);
+        g_installProcess = NULL;
+    }
+    g_installing = FALSE;
+    EnableWindow(g_btnSelect, TRUE);
+    EnableWindow(g_btnBuild, TRUE);
+    EnableWindow(g_btnPlay, TRUE);
+    EnableWindow(g_btnInstall, TRUE);
+    RefreshEnvironmentPath();
+
+    if (code == 0)
+    {
+        SetWindowTextW(g_status, L"Requirements installed. You can now select your ISO and click Build.");
+        ShowInfo(g_hwnd, L"Requirements installed.\n\nYou can now select your ISO and click Build.");
+    }
+    else
+    {
+        SetWindowTextW(g_status, L"Requirement install failed. See launcher-install.log.");
+        StringCchPrintfW(message, MAXP,
+                         L"Requirement install failed (exit code %lu).\n\nInstall log:\n%s\n\n"
+                         L"Do you want to open the log?",
+                         (unsigned long)code, g_installLogPath);
+        if (MessageBoxW(g_hwnd, message, APP_TITLE, MB_YESNO | MB_ICONERROR) == IDYES)
+            OpenLogFile(g_installLogPath);
+    }
+}
+
+static void StartInstallRequirements(void)
+{
+    WCHAR psPath[MAXP];
+    WCHAR script[MAXP];
+    WCHAR command[MAXP * 4];
+    SECURITY_ATTRIBUTES sa;
+    HANDLE logFile;
+    HANDLE nulFile;
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    BOOL ok;
+
+    if (g_building || g_installing)
+        return;
+    if (!DetectPowerShell(psPath, MAXP))
+    {
+        ShowError(g_hwnd, L"Windows PowerShell was not found.");
+        return;
+    }
+    JoinPath(script, MAXP, g_root, L"scripts\\install-requirements.ps1");
+    if (!FileExists(script))
+    {
+        ShowError(g_hwnd, L"scripts\\install-requirements.ps1 was not found.\n\nRun git pull, then try again.");
+        return;
+    }
+    if (MessageBoxW(g_hwnd,
+                    L"Install the build requirements with winget?\n\n"
+                    L"This installs Git, Python 3, CMake, Ninja, GNU Make, and Visual Studio 2022 Build Tools with C++.\n\n"
+                    L"Visual Studio is large and can take 10-20 minutes. Windows may show permission prompts.\n\n"
+                    L"Continue?",
+                    APP_TITLE, MB_OKCANCEL | MB_ICONINFORMATION) != IDOK)
+        return;
+
+    StringCchPrintfW(g_installLogPath, MAXP, L"%s\\launcher-install.log", g_root);
+    ZeroMemory(&sa, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    logFile = CreateFileW(g_installLogPath, GENERIC_WRITE,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                          CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (logFile == INVALID_HANDLE_VALUE)
+    {
+        ShowError(g_hwnd, L"Could not create launcher-install.log.");
+        return;
+    }
+    nulFile = CreateFileW(L"NUL", GENERIC_READ,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = (nulFile != INVALID_HANDLE_VALUE) ? nulFile : NULL;
+    si.hStdOutput = logFile;
+    si.hStdError = logFile;
+
+    StringCchPrintfW(command, MAXP * 4,
+                     L"\"%s\" -NoLogo -NoProfile -ExecutionPolicy Bypass -File \"%s\"",
+                     psPath, script);
+    ZeroMemory(&pi, sizeof(pi));
+    ok = CreateProcessW(psPath, command, NULL, NULL, TRUE,
+                        CREATE_NO_WINDOW, NULL, g_root, &si, &pi);
+    if (nulFile != INVALID_HANDLE_VALUE)
+        CloseHandle(nulFile);
+    CloseHandle(logFile);
+    if (!ok)
+    {
+        ShowError(g_hwnd, L"Could not start the requirements install.");
+        return;
+    }
+
+    CloseHandle(pi.hThread);
+    g_installProcess = pi.hProcess;
+    g_installing = TRUE;
+    g_lastStatus[0] = L'\0';
+    EnableWindow(g_btnSelect, FALSE);
+    EnableWindow(g_btnBuild, FALSE);
+    EnableWindow(g_btnPlay, FALSE);
+    EnableWindow(g_btnInstall, FALSE);
+    SetWindowTextW(g_status, L"Installing requirements. Visual Studio Build Tools can take 10-20 minutes.");
+    SetTimer(g_hwnd, TIMER_INSTALL, 300, NULL);
 }
 
 static BOOL PackageExists(void)
@@ -930,12 +1149,16 @@ static void CreateControls(HWND hwnd)
     MakeStatic(hwnd, L"First build unpacks the disc, builds the game, and saves Spongebob.exe with Game.iso.",
                28, 282, 604, 20, g_fontSmall, SS_LEFT | SS_SIMPLE);
 
-    MakeStatic(hwnd, L"Game core (CPU)", 28, 318, 604, 20, g_fontBold, SS_LEFT | SS_SIMPLE);
-    MakeButton(hwnd, L"Static recompiled module", IDC_CORE_STATIC, 28, 342, 250, 28,
+    g_btnInstall = MakeButton(hwnd, L"Install Requirements", IDC_INSTALL, 28, 312, 220, 36, BS_PUSHBUTTON);
+    MakeStatic(hwnd, L"Installs Git, Python 3, CMake, Ninja, GNU Make, and the Visual Studio C++ build tools.",
+               262, 314, 370, 34, g_fontSmall, SS_LEFT);
+
+    MakeStatic(hwnd, L"Game core (CPU)", 28, 370, 604, 20, g_fontBold, SS_LEFT | SS_SIMPLE);
+    MakeButton(hwnd, L"Static recompiled module", IDC_CORE_STATIC, 28, 394, 250, 28,
                BS_AUTORADIOBUTTON | WS_GROUP);
-    MakeButton(hwnd, L"JIT core", IDC_CORE_JIT, 300, 342, 160, 28, BS_AUTORADIOBUTTON);
+    MakeButton(hwnd, L"JIT core", IDC_CORE_JIT, 300, 394, 160, 28, BS_AUTORADIOBUTTON);
     MakeStatic(hwnd, L"Static is the default. JIT can be faster at higher resolution.",
-               28, 380, 604, 20, g_fontSmall, SS_LEFT | SS_SIMPLE);
+               28, 432, 604, 20, g_fontSmall, SS_LEFT | SS_SIMPLE);
 
     JoinPath(iniPath, MAXP, g_root, L"launcher.ini");
     GetPrivateProfileStringW(L"launcher", L"iso", L"", g_iso, MAXP, iniPath);
@@ -1122,6 +1345,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
             case IDC_CONTROLS:
                 OpenControlsSetup(hwnd);
                 break;
+            case IDC_INSTALL:
+                StartInstallRequirements();
+                break;
             case IDC_CORE_STATIC:
             case IDC_CORE_JIT:
                 g_use_jit = (LOWORD(wParam) == IDC_CORE_JIT);
@@ -1141,9 +1367,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         {
             DWORD code = STILL_ACTIVE;
             if (GetExitCodeProcess(g_buildProcess, &code) && code == STILL_ACTIVE)
-                UpdateBuildStatusFromLog();
+                UpdateStatusFromLog(g_logPath, L"Building");
             else
                 FinishBuild(code);
+        }
+        else if (wParam == TIMER_INSTALL && g_installProcess)
+        {
+            DWORD code = STILL_ACTIVE;
+            if (GetExitCodeProcess(g_installProcess, &code) && code == STILL_ACTIVE)
+                UpdateStatusFromLog(g_installLogPath, L"Installing");
+            else
+                FinishInstall(code);
         }
         return 0;
 
@@ -1151,6 +1385,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         if (g_building)
         {
             ShowInfo(hwnd, L"A build is still running.\n\nWait for it to finish, then close the launcher.");
+            return 0;
+        }
+        if (g_installing)
+        {
+            ShowInfo(hwnd, L"Requirements are still installing.\n\nWait for the install to finish, then close the launcher.");
             return 0;
         }
         DestroyWindow(hwnd);
@@ -1161,6 +1400,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         {
             CloseHandle(g_buildProcess);
             g_buildProcess = NULL;
+        }
+        if (g_installProcess)
+        {
+            CloseHandle(g_installProcess);
+            g_installProcess = NULL;
         }
         DeleteObject(g_fontTitle);
         DeleteObject(g_fontSubtitle);
@@ -1222,7 +1466,7 @@ static int RunLauncher(HINSTANCE instance)
     rc.left = 0;
     rc.top = 0;
     rc.right = S(660);
-    rc.bottom = S(410);
+    rc.bottom = S(462);
     AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
     width = rc.right - rc.left;
     height = rc.bottom - rc.top;
