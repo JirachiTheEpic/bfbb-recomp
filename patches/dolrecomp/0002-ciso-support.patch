@@ -1,0 +1,380 @@
+diff --git a/src/frontend/container/disc_extract.c b/src/frontend/container/disc_extract.c
+index 999f1d5..32545fb 100644
+--- a/src/frontend/container/disc_extract.c
++++ b/src/frontend/container/disc_extract.c
+@@ -26,6 +26,12 @@
+ #define MAX_PATH_BUF 4096
+ #define COPY_CHUNK   0x10000u
+ 
++/* GameCube CISO container: "CISO", little-endian block size, 1-byte block map. */
++#define CISO_MAGIC       "CISO"
++#define CISO_HEADER_SIZE 0x8000u
++#define CISO_MAP_SIZE    (CISO_HEADER_SIZE - 8u)
++#define CISO_UNUSED_BLOCK 0xFFFFu
++
+ #ifdef _WIN32
+ #define WIT_EXE_NAME "wit.exe"
+ #else
+@@ -49,7 +55,11 @@ typedef struct {
+ 
+ typedef struct {
+     FILE* file;
+-    u64 size;
++    u64 size;       /* logical disc size */
++    u64 file_size;  /* size of the file on disk */
++    int is_ciso;
++    u32 ciso_block_size;
++    u16* ciso_map;
+ } RawReader;
+ 
+ typedef struct {
+@@ -61,8 +71,8 @@ typedef struct {
+ } FstEntry;
+ 
+ static void print_usage(void) {
+-    printf("usage: dolrecomp.exe extract [options] <image.iso|image.wbfs> <output-dir>\n");
+-    printf("       dolrecomp.exe extract --info <image.iso|image.wbfs>\n");
++    printf("usage: dolrecomp.exe extract [options] <image.iso|image.ciso|image.wbfs> <output-dir>\n");
++    printf("       dolrecomp.exe extract --info <image.iso|image.ciso|image.wbfs>\n");
+     printf("\n");
+     printf("options:\n");
+     printf("  --info             print basic image info\n");
+@@ -71,8 +81,8 @@ static void print_usage(void) {
+     printf("  --wit <path>       path to wit or wit.exe\n");
+     printf("  --help, -h         show this help\n");
+     printf("\n");
+-    printf("supported inputs: .iso, .wbfs\n");
+-    printf("native support: GameCube ISO filesystem extraction\n");
++    printf("supported inputs: .iso, .ciso, .wbfs\n");
++    printf("native support: GameCube ISO and CISO filesystem extraction\n");
+     printf("wit bridge: Wii ISO and WBFS extraction\n");
+ }
+ 
+@@ -109,12 +119,16 @@ static int is_iso_path(const char* path) {
+     return ascii_ieq(path_extension(path), ".iso");
+ }
+ 
++static int is_ciso_path(const char* path) {
++    return ascii_ieq(path_extension(path), ".ciso");
++}
++
+ static int is_wbfs_path(const char* path) {
+     return ascii_ieq(path_extension(path), ".wbfs");
+ }
+ 
+ static int is_supported_image_path(const char* path) {
+-    return is_iso_path(path) || is_wbfs_path(path);
++    return is_iso_path(path) || is_ciso_path(path) || is_wbfs_path(path);
+ }
+ 
+ static int seek_file_base(FILE* file, s64 offset, int origin) {
+@@ -146,33 +160,133 @@ static int get_file_size(FILE* file, u64* size) {
+     return seek_file(file, 0);
+ }
+ 
++static u32 read_le32(const u8* p) {
++    return (u32)p[0] | ((u32)p[1] << 8) |
++           ((u32)p[2] << 16) | ((u32)p[3] << 24);
++}
++
+ static int read_at(RawReader* reader, u64 offset, void* out, size_t size) {
+     if (offset > reader->size || size > reader->size - offset)
+         return 0;
+-    if (!seek_file(reader->file, offset))
+-        return 0;
+-    return fread(out, 1, size, reader->file) == size;
++
++    if (!reader->is_ciso) {
++        if (offset > reader->file_size || size > reader->file_size - offset)
++            return 0;
++        if (!seek_file(reader->file, offset))
++            return 0;
++        return fread(out, 1, size, reader->file) == size;
++    }
++
++    u8* dst = (u8*)out;
++    u64 cursor = offset;
++    size_t remaining = size;
++    while (remaining > 0) {
++        u64 block = cursor / reader->ciso_block_size;
++        u32 data_offset = (u32)(cursor % reader->ciso_block_size);
++        size_t in_block = (size_t)(reader->ciso_block_size - data_offset);
++        size_t chunk = remaining < in_block ? remaining : in_block;
++        u16 index;
++
++        if (block >= CISO_MAP_SIZE)
++            return 0;
++        index = reader->ciso_map[block];
++        if (index == CISO_UNUSED_BLOCK) {
++            memset(dst, 0, chunk);
++        } else {
++            u64 file_off = (u64)CISO_HEADER_SIZE +
++                           (u64)index * reader->ciso_block_size + data_offset;
++            if (file_off > reader->file_size ||
++                chunk > reader->file_size - file_off)
++                return 0;
++            if (!seek_file(reader->file, file_off))
++                return 0;
++            if (fread(dst, 1, chunk, reader->file) != chunk)
++                return 0;
++        }
++        dst += chunk;
++        cursor += chunk;
++        remaining -= chunk;
++    }
++    return 1;
+ }
+ 
++static void raw_reader_close(RawReader* reader);
++
+ static int raw_reader_open(RawReader* reader, const char* path) {
++    u8 magic[4];
++
+     memset(reader, 0, sizeof(*reader));
+     reader->file = fopen(path, "rb");
+     if (!reader->file) {
+         fprintf(stderr, "error: can't open '%s'\n", path);
+         return 0;
+     }
+-    if (!get_file_size(reader->file, &reader->size)) {
++    if (!get_file_size(reader->file, &reader->file_size)) {
+         fprintf(stderr, "error: can't get size for '%s'\n", path);
+         fclose(reader->file);
+         reader->file = NULL;
+         return 0;
+     }
++    reader->size = reader->file_size;
++
++    if (reader->file_size >= sizeof(magic) &&
++        seek_file(reader->file, 0) &&
++        fread(magic, 1, sizeof(magic), reader->file) == sizeof(magic) &&
++        memcmp(magic, CISO_MAGIC, sizeof(magic)) == 0) {
++        u8* header;
++        u32 block_size;
++        u32 used = 0;
++
++        if (reader->file_size < CISO_HEADER_SIZE) {
++            fprintf(stderr, "error: CISO header is cut short in '%s'\n", path);
++            raw_reader_close(reader);
++            return 0;
++        }
++        header = (u8*)malloc(CISO_HEADER_SIZE);
++        if (!header) {
++            fprintf(stderr, "error: out of memory\n");
++            raw_reader_close(reader);
++            return 0;
++        }
++        if (!seek_file(reader->file, 0) ||
++            fread(header, 1, CISO_HEADER_SIZE, reader->file) != CISO_HEADER_SIZE) {
++            fprintf(stderr, "error: can't read CISO header from '%s'\n", path);
++            free(header);
++            raw_reader_close(reader);
++            return 0;
++        }
++        block_size = read_le32(header + 4);
++        if (block_size == 0) {
++            fprintf(stderr, "error: invalid CISO block size in '%s'\n", path);
++            free(header);
++            raw_reader_close(reader);
++            return 0;
++        }
++        reader->ciso_map = (u16*)malloc(CISO_MAP_SIZE * sizeof(u16));
++        if (!reader->ciso_map) {
++            fprintf(stderr, "error: out of memory\n");
++            free(header);
++            raw_reader_close(reader);
++            return 0;
++        }
++        for (u32 i = 0; i < CISO_MAP_SIZE; i++) {
++            if (header[8 + i] == 1)
++                reader->ciso_map[i] = (u16)used++;
++            else
++                reader->ciso_map[i] = CISO_UNUSED_BLOCK;
++        }
++        free(header);
++        reader->is_ciso = 1;
++        reader->ciso_block_size = block_size;
++        reader->size = (u64)CISO_MAP_SIZE * block_size;
++    }
+     return 1;
+ }
+ 
+ static void raw_reader_close(RawReader* reader) {
+     if (reader->file)
+         fclose(reader->file);
++    free(reader->ciso_map);
+     memset(reader, 0, sizeof(*reader));
+ }
+ 
+@@ -461,7 +575,7 @@ static ExtractResult extract_gamecube_iso_native(const Options* opts) {
+         return EXTRACT_FAILED;
+     }
+ 
+-    printf("format: GameCube ISO\n");
++    printf("format: GameCube %s\n", reader.is_ciso ? "CISO" : "ISO");
+     printf("game id: %.6s\n", header);
+ 
+     if (!make_dir_tree(opts->output_dir)) {
+@@ -565,7 +679,12 @@ static int print_native_info(const char* path) {
+         u32 dol_offset = read_be32(header + 0x420);
+         u32 fst_offset = read_be32(header + 0x424);
+         u32 fst_size = read_be32(header + 0x428);
+-        printf("format: %s\n", gc_magic == GC_MAGIC ? "GameCube ISO" : "Wii ISO");
++        if (gc_magic == GC_MAGIC)
++            printf("format: GameCube %s\n", reader.is_ciso ? "CISO" : "ISO");
++        else
++            printf("format: Wii ISO\n");
++        if (reader.is_ciso)
++            printf("CISO block size: %u bytes\n", reader.ciso_block_size);
+         printf("game id: %.6s\n", header);
+         printf("main.dol: 0x%08X\n", dol_offset);
+         printf("fst:      0x%08X (0x%X bytes)\n", fst_offset, fst_size);
+@@ -575,7 +694,7 @@ static int print_native_info(const char* path) {
+         return 1;
+     }
+ 
+-    printf("format: unknown ISO/WBFS contents\n");
++    printf("format: unknown ISO/CISO/WBFS contents\n");
+     raw_reader_close(&reader);
+     return 1;
+ }
+@@ -754,7 +873,7 @@ int disc_extract_main(int argc, char** argv) {
+         return parsed == 0 ? 0 : 1;
+ 
+     if (!is_supported_image_path(opts.input_path)) {
+-        fprintf(stderr, "unsupported format: only .iso and .wbfs are supported\n");
++        fprintf(stderr, "unsupported format: only .iso, .ciso, and .wbfs are supported\n");
+         return 1;
+     }
+ 
+diff --git a/tests/test_disc_extract.c b/tests/test_disc_extract.c
+index 86c22fa..3fa12fc 100644
+--- a/tests/test_disc_extract.c
++++ b/tests/test_disc_extract.c
+@@ -22,6 +22,13 @@ static void put_be32(u8* p, u32 v) {
+     p[3] = (u8)v;
+ }
+ 
++static void put_le32(u8* p, u32 v) {
++    p[0] = (u8)v;
++    p[1] = (u8)(v >> 8);
++    p[2] = (u8)(v >> 16);
++    p[3] = (u8)(v >> 24);
++}
++
+ static int make_dir_one(const char* path) {
+ #ifdef _WIN32
+     return _mkdir(path) == 0 || errno == EEXIST;
+@@ -124,9 +131,8 @@ static char* quote_arg(const char* arg) {
+ }
+ #endif
+ 
+-static int write_sample_gcm(const char* path) {
+-    u8 image[0x6000];
+-    memset(image, 0, sizeof(image));
++static void fill_sample_gcm(u8* image, size_t size) {
++    memset(image, 0, size);
+ 
+     memcpy(image, "GAFE01", 6);
+     put_be32(image + 0x1c, 0xC2339F3Du);
+@@ -149,6 +155,11 @@ static int write_sample_gcm(const char* path) {
+     put_be32(fst + 0x20, 5);
+     memcpy(fst + 0x24, "\0dir\0hello.txt\0", 16);
+     memcpy(image + 0x5000, "hello", 5);
++}
++
++static int write_sample_gcm(const char* path) {
++    u8 image[0x6000];
++    fill_sample_gcm(image, sizeof(image));
+ 
+     FILE* f = fopen(path, "wb");
+     if (!f)
+@@ -157,6 +168,43 @@ static int write_sample_gcm(const char* path) {
+     return fclose(f) == 0 && ok;
+ }
+ 
++static int write_sample_ciso(const char* path, u32 block_size) {
++    enum { HEADER_SIZE = 0x8000u, MAP_SIZE = HEADER_SIZE - 8u };
++    u8 image[0x6000];
++    u8* header = (u8*)calloc(1, HEADER_SIZE);
++    if (!header)
++        return 0;
++    fill_sample_gcm(image, sizeof(image));
++
++    u32 blocks = (u32)((sizeof(image) + block_size - 1) / block_size);
++    memcpy(header, "CISO", 4);
++    put_le32(header + 4, block_size);
++    if (blocks > MAP_SIZE) {
++        free(header);
++        return 0;
++    }
++    for (u32 i = 0; i < blocks; i++)
++        header[8 + i] = 1;
++
++    FILE* f = fopen(path, "wb");
++    if (!f) {
++        free(header);
++        return 0;
++    }
++    int ok = fwrite(header, 1, HEADER_SIZE, f) == HEADER_SIZE;
++    for (u32 i = 0; i < blocks && ok; i++) {
++        u8 block[0x4000];
++        size_t start = (size_t)i * block_size;
++        size_t remaining = sizeof(image) - start;
++        size_t chunk = remaining < block_size ? remaining : block_size;
++        memset(block, 0, block_size);
++        memcpy(block, image + start, chunk);
++        ok = fwrite(block, 1, block_size, f) == block_size;
++    }
++    free(header);
++    return fclose(f) == 0 && ok;
++}
++
+ static int read_file(const char* path, char* out, size_t out_size) {
+     FILE* f = fopen(path, "rb");
+     if (!f)
+@@ -301,6 +349,44 @@ int main(int argc, char** argv) {
+         return 1;
+     }
+ 
++    char ciso_path[1024];
++    char ciso_out_dir[1024];
++    char ciso_extracted_path[1024];
++    if (!join_path(ciso_path, sizeof(ciso_path), work_dir, "sample.ciso") ||
++        !join_path(ciso_out_dir, sizeof(ciso_out_dir), work_dir, "out-ciso") ||
++        !join_path(ciso_extracted_path, sizeof(ciso_extracted_path), ciso_out_dir,
++                   "files/dir/hello.txt")) {
++        fprintf(stderr, "path too long\n");
++        free(extractor_path);
++        free(work_dir_path);
++        return 1;
++    }
++    if (!write_sample_ciso(ciso_path, 0x4000)) {
++        fprintf(stderr, "failed to write sample CISO\n");
++        free(extractor_path);
++        free(work_dir_path);
++        return 1;
++    }
++    if (!run_extract_native(extractor, ciso_path, ciso_out_dir)) {
++        fprintf(stderr, "extractor failed for CISO\n");
++        free(extractor_path);
++        free(work_dir_path);
++        return 1;
++    }
++    if (!read_file(ciso_extracted_path, contents, sizeof(contents)) ||
++        strcmp(contents, "hello") != 0) {
++        fprintf(stderr, "CISO extracted contents mismatch\n");
++        free(extractor_path);
++        free(work_dir_path);
++        return 1;
++    }
++    if (!run_info(extractor, ciso_path)) {
++        fprintf(stderr, "CISO info failed\n");
++        free(extractor_path);
++        free(work_dir_path);
++        return 1;
++    }
++
+     char gcm_path[1024];
+     if (!join_path(gcm_path, sizeof(gcm_path), work_dir, "sample.gcm")) {
+         fprintf(stderr, "path too long\n");

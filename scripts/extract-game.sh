@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
-# Extract a GameCube ISO into the project's game directory, then verify it.
-# If a verified extraction already exists, reuse it and do not need ISO.
+# Extract a GameCube ISO or CISO into the project's game directory, then verify it.
+# If a verified extraction already exists, reuse it and do not need a disc image.
 
 set -eu
 
@@ -27,12 +27,12 @@ fi
 
 if [ -z "$ISO" ]; then
     echo "error: no extracted game at $DEST." >&2
-    echo "Pass ISO=/path/to/SpongeBob.iso (NTSC-U GameCube, GQPE78)." >&2
+    echo "Pass ISO=/path/to/SpongeBob.iso or /path/to/SpongeBob.ciso (NTSC-U GameCube, GQPE78)." >&2
     exit 1
 fi
 
 if [ ! -f "$ISO" ]; then
-    echo "error: ISO not found: $ISO" >&2
+    echo "error: disc image not found: $ISO" >&2
     exit 1
 fi
 

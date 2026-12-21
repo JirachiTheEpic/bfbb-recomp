@@ -60,12 +60,18 @@ Install Visual Studio 2022 (or Build Tools) with the **Desktop development with 
 
    If you already cloned it without submodules, run `make check FETCH=1` or `make submodules`.
 
-2. Put your legally owned NTSC-U GameCube disc image at `iso/bfbb.iso`. The `iso/` folder is ignored by Git.
+2. Put your legally owned NTSC-U GameCube disc image (`.iso` or `.ciso`) at `iso/bfbb.iso` or `iso/bfbb.ciso`. The `iso/` folder is ignored by Git.
 
 3. Extract, verify, recompile, and launch:
 
    ```sh
    make run ISO=iso/bfbb.iso
+   ```
+
+   CISO files work directly. You do not need to convert them to ISO:
+
+   ```sh
+   make run ISO=iso/bfbb.ciso
    ```
 
    You can also pass any other path directly:
@@ -88,17 +94,17 @@ The build fails with a clear error if the image is not `GQPE78` or if `sys/main.
 
 1. Double-click `launcher.exe`.
 2. If the build tools are missing, click **Install Requirements**. It uses winget to install Git for Windows, Python 3, CMake, Ninja, GNU Make, and Visual Studio 2022 Build Tools with the C++ workload. It needs internet and may show Windows permission prompts. Visual Studio is large and can take 10-20 minutes. The log is `launcher-install.log`.
-3. Click **Select ISO...** and pick your NTSC-U Battle for Bikini Bottom ISO.
+3. Pick **ISO (.iso)** or **CISO (.ciso)**, click **Select Image...**, and pick your NTSC-U Battle for Bikini Bottom disc image. The launcher remembers both paths, so you can switch between your ISO and CISO.
 4. Click **Build**. The first build can take several minutes.
 5. Click **Play**.
 
 **Build** saves the finished game in the `Spongebob` folder next to `launcher.exe`:
 
 - `Spongebob\Spongebob.exe` starts the game.
-- `Spongebob\Game.iso` is a copy of the ISO you selected.
+- `Spongebob\Game.iso` or `Spongebob\Game.ciso` is a copy of the disc image you selected. CISO files are used directly; no conversion is needed.
 - `Spongebob\` also holds the game module, the runtime, and the needed DLLs.
 
-On the first play, `Spongebob.exe` unpacks `Game.iso` into `Spongebob\Game`. Later plays start at once. You can copy the whole `Spongebob` folder to another place and run `Spongebob.exe` from there.
+On the first play, `Spongebob.exe` unpacks `Game.iso` or `Game.ciso` into `Spongebob\Game`. Later plays start at once. You can copy the whole `Spongebob` folder to another place and run `Spongebob.exe` from there.
 
 `Spongebob.exe` runs the game in 16:9 widescreen with the static recompiled game module as the default CPU core. The build compiles and packages the module from `main.dol`.
 
@@ -115,7 +121,7 @@ The choice is saved in `launcher.ini` in the same folder.
 
 | Step | Where it goes | What happens |
 | --- | --- | --- |
-| `make extract ISO=...` | `extracted/GQPE78/` | Extracts the GameCube disc with DolRecomp, then checks the disc ID, GameCube magic, and `main.dol` SHA-1. |
+| `make extract ISO=...` | `extracted/GQPE78/` | Extracts the GameCube disc (ISO or CISO) with DolRecomp, then checks the disc ID, GameCube magic, and `main.dol` SHA-1. |
 | `make recompile` | `build/modules/GQPE78/` | Runs DolRecomp on `main.dol`, compiles the generated C with your host compiler, and saves a native game module. |
 | `make run` | - | Does the steps above when needed, installs a keyboard profile if none exists, and starts the ModernGekko runner. |
 | `make verify` | - | Re-checks the extracted files and prints the DOL hashes and entry point. |
@@ -129,9 +135,10 @@ make help                         # List all targets
 make check                        # Check compilers and build tools
 make check FETCH=1                # Same, and fetch the source submodules if missing
 make tools                        # Build DolRecomp and ModernGekko
-make extract ISO=iso/bfbb.iso     # Extract and verify the game
+make extract ISO=iso/bfbb.iso     # Extract and verify the game (ISO or CISO)
 make recompile ISO=iso/bfbb.iso   # Build the game module without launching
 make run ISO=iso/bfbb.iso         # Extract, recompile, and play
+make run ISO=iso/bfbb.ciso        # Same, with a CISO disc image
 make run                          # Play an already extracted game
 make input-profile                # Install the default keyboard profile if missing
 make llvm ISO=iso/bfbb.iso        # Build with the LLVM backend and play
@@ -144,7 +151,7 @@ make clean                        # Delete all build output and extracted game f
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `ISO` | none | Path to your NTSC-U GameCube disc image. Needed only for the first extraction. |
+| `ISO` | none | Path to your NTSC-U GameCube disc image (`.iso` or `.ciso`). Needed only for the first extraction. |
 | `JOBS` | CPU count | Parallel build jobs. |
 | `BACKEND` | `c` | Code generator: `c` (portable) or `llvm`. |
 | `LLVM_DIR` | CMake search | Path to LLVM 19 or 20's CMake package when using `BACKEND=llvm`. |
@@ -208,6 +215,7 @@ The NTSC-U release needs a few settings that are included in this project:
 - [patches/moderngekko/0001-support-byte-dol-patches.patch](patches/moderngekko/0001-support-byte-dol-patches.patch) adds `byte` patch support to `moderngekko-port`. Battle for Bikini Bottom's default `GQPE78.ini` uses `0x803CD04C:byte:0x00000000` for the EFB fix, which the pinned upstream tool rejects. `make moderngekko` applies this patch to `lib/ModernGekko` automatically.
 - `patches/recompcore/0001-static-recomp-performance.patch` adds the memory and floating-point fast paths, the host-call fast path, the Win32 View menu options, and module LTO settings to the nested `lib/ModernGekko/vendor/dolphin` tree.
 - `patches/dolrecomp/0001-static-recomp-performance.patch` adds `restrict`-qualified generated functions, the larger loop cycle budget, direct host calls, indexed dispatch shift lookup, and inline paired-single/single/double arithmetic fast paths to `lib/DolRecomp`.
+- `patches/dolrecomp/0002-ciso-support.patch` adds direct GameCube CISO disc image reading to `dolrecomp extract` in `lib/DolRecomp`, so ISO and CISO files both extract without conversion.
 - `patches/moderngekko/0004-window-resolution-and-fps-menu.patch` adds the `resolution=window` option, launcher label, and module optimization revision bump to `lib/ModernGekko`.
 
 The upstream revisions are pinned as Git submodule commits. If `scripts/apply-patches.sh` reports a conflict, one of the submodule checkouts is not at the pinned revision or has local changes.

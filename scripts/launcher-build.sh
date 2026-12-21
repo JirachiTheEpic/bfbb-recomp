@@ -1,12 +1,13 @@
 #!/usr/bin/env sh
-# Build the game and package it as Spongebob/Spongebob.exe with Game.iso.
-# Called by the Build button in launcher.exe. Can also be run by hand:
+# Build the game and package it as Spongebob/Spongebob.exe with Game.iso or
+# Game.ciso. Called by the Build button in launcher.exe. Can also be run by hand:
 #   sh scripts/launcher-build.sh "/path/to/SpongeBob.iso"
+#   sh scripts/launcher-build.sh "/path/to/SpongeBob.ciso"
 
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-ISO=${1:-}
+IMAGE=${1:-}
 
 fail()
 {
@@ -14,9 +15,24 @@ fail()
     exit 1
 }
 
-[ -n "$ISO" ] || fail "no ISO path given"
-[ -f "$ISO" ] || fail "ISO not found: $ISO"
+[ -n "$IMAGE" ] || fail "no ISO or CISO path given"
+[ -f "$IMAGE" ] || fail "disc image not found: $IMAGE"
 [ -f "$ROOT/launcher.exe" ] || fail "launcher.exe not found in $ROOT (run 'make launcher' or git pull first)"
+
+image_name=${IMAGE##*/}
+case "$(printf '%s' "${image_name##*.}" | tr 'A-Z' 'a-z')" in
+    iso)
+        IMAGE_KIND=iso
+        GAME_IMAGE=Game.iso
+        ;;
+    ciso)
+        IMAGE_KIND=ciso
+        GAME_IMAGE=Game.ciso
+        ;;
+    *)
+        fail "disc image must be a .iso or .ciso file: $IMAGE"
+        ;;
+esac
 
 PYTHON=${PYTHON:-}
 if [ -z "$PYTHON" ]; then
@@ -36,18 +52,18 @@ if [ -z "$PYTHON" ]; then
     fi
 fi
 
-# Reuse the extracted game only when it came from this ISO.
-stamp=$(stat -c '%s:%Y:%n' "$ISO" 2>/dev/null || printf '%s' "$ISO")
+# Reuse the extracted game only when it came from this disc image.
+stamp=$(stat -c '%s:%Y:%n' "$IMAGE" 2>/dev/null || printf '%s' "$IMAGE")
 stamp_file="$ROOT/extracted/.iso-stamp"
 if [ -f "$ROOT/extracted/GQPE78/sys/main.dol" ] && [ -f "$stamp_file" ] && [ "$(cat "$stamp_file")" = "$stamp" ]; then
-    printf '==> Using the extracted game from the selected ISO.\n'
+    printf '==> Using the extracted game from the selected disc image.\n'
 else
-    printf '==> Extracting the game from the selected ISO.\n'
+    printf '==> Extracting the game from the selected disc image.\n'
     rm -rf "$ROOT/extracted/GQPE78"
 fi
 
 printf '==> Building the tools and the game module. This can take several minutes.\n'
-if ! make -C "$ROOT" recompile ISO="$ISO" PYTHON="$PYTHON"; then
+if ! make -C "$ROOT" recompile ISO="$IMAGE" PYTHON="$PYTHON"; then
     fail "make recompile failed"
 fi
 
@@ -160,8 +176,9 @@ copy_vc_runtime()
 }
 copy_vc_runtime "$STAGING"
 
-printf '==> Copying the selected ISO to Game.iso. This can take a moment.\n'
-cp -f "$ISO" "$STAGING/Game.iso"
+printf '==> Copying the selected disc image to %s. This can take a moment.\n' "$GAME_IMAGE"
+cp -f "$IMAGE" "$STAGING/$GAME_IMAGE"
+printf '[launcher]\nimage=%s\n' "$IMAGE_KIND" > "$STAGING/launcher.ini"
 
 rm -rf "$DIST" || fail "could not replace $DIST (close Spongebob.exe and try again)"
 mv "$STAGING" "$DIST"
@@ -169,4 +186,4 @@ trap - EXIT HUP INT TERM
 
 printf '==> Build complete.\n'
 printf '    %s\n' "$DIST/Spongebob.exe"
-printf '    %s\n' "$DIST/Game.iso"
+printf '    %s\n' "$DIST/$GAME_IMAGE"

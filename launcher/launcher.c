@@ -1,9 +1,9 @@
 /*
  * Battle for Bikini Bottom launcher.
  *
- * launcher.exe lets the user pick an ISO, build the game, and play it.
+ * launcher.exe lets the user pick an ISO or CISO, build the game, and play it.
  * The same binary is copied to Spongebob/Spongebob.exe. In that file name it
- * unpacks Game.iso on first run and starts moderngekko-run.exe.
+ * unpacks Game.iso or Game.ciso on first run and starts moderngekko-run.exe.
  */
 
 #ifndef UNICODE
@@ -36,6 +36,8 @@
 #define IDC_CORE_STATIC 1007
 #define IDC_CORE_JIT 1008
 #define IDC_INSTALL 1009
+#define IDC_IMAGE_ISO 1010
+#define IDC_IMAGE_CISO 1011
 #define IDC_PACKAGE_PLAY 1101
 #define IDC_PACKAGE_CONTROLS 1102
 #define IDC_PACKAGE_CORE_STATIC 1103
@@ -61,6 +63,9 @@ static COLORREF g_bgColor;
 static int g_dpi = 96;
 static WCHAR g_root[MAXP];
 static WCHAR g_iso[MAXP];
+static WCHAR g_image_iso[MAXP];
+static WCHAR g_image_ciso[MAXP];
+static BOOL g_use_ciso_image;
 static WCHAR g_logPath[MAXP];
 static HANDLE g_buildProcess;
 static HANDLE g_installProcess;
@@ -124,6 +129,69 @@ static void SaveCoreSetting(const WCHAR *dir, BOOL useJit)
 
     JoinPath(iniPath, MAXP, dir, L"launcher.ini");
     WritePrivateProfileStringW(L"launcher", L"core", useJit ? L"jit" : L"static", iniPath);
+}
+
+static BOOL IsCisoPath(const WCHAR *path)
+{
+    const WCHAR *dot = wcsrchr(path, L'.');
+    return dot && _wcsicmp(dot, L".ciso") == 0;
+}
+
+static BOOL IsSupportedImagePath(const WCHAR *path)
+{
+    const WCHAR *dot = wcsrchr(path, L'.');
+    return dot && (_wcsicmp(dot, L".iso") == 0 || _wcsicmp(dot, L".ciso") == 0);
+}
+
+static void SyncActiveImage(void)
+{
+    CopyString(g_iso, MAXP, g_use_ciso_image ? g_image_ciso : g_image_iso);
+}
+
+static void LoadImageSettings(const WCHAR *dir)
+{
+    WCHAR iniPath[MAXP];
+    WCHAR stored[MAXP];
+    WCHAR storedCiso[MAXP];
+    WCHAR mode[32];
+
+    g_image_iso[0] = L'\0';
+    g_image_ciso[0] = L'\0';
+    g_use_ciso_image = FALSE;
+    JoinPath(iniPath, MAXP, dir, L"launcher.ini");
+    GetPrivateProfileStringW(L"launcher", L"iso", L"", stored, MAXP, iniPath);
+    if (IsCisoPath(stored))
+        CopyString(g_image_ciso, MAXP, stored);
+    else
+        CopyString(g_image_iso, MAXP, stored);
+    GetPrivateProfileStringW(L"launcher", L"ciso", L"", storedCiso, MAXP, iniPath);
+    if (storedCiso[0] != L'\0')
+        CopyString(g_image_ciso, MAXP, storedCiso);
+    GetPrivateProfileStringW(L"launcher", L"image", L"", mode, 32, iniPath);
+    if (_wcsicmp(mode, L"ciso") == 0)
+        g_use_ciso_image = TRUE;
+    else if (_wcsicmp(mode, L"iso") == 0)
+        g_use_ciso_image = FALSE;
+    else if (IsCisoPath(stored) || g_image_iso[0] == L'\0')
+        g_use_ciso_image = g_image_ciso[0] != L'\0';
+    if (g_use_ciso_image && g_image_ciso[0] == L'\0' && g_image_iso[0] != L'\0')
+        g_use_ciso_image = FALSE;
+    if (!g_use_ciso_image && g_image_iso[0] == L'\0' && g_image_ciso[0] != L'\0')
+        g_use_ciso_image = TRUE;
+    SyncActiveImage();
+}
+
+static void SaveImageSettings(const WCHAR *dir)
+{
+    WCHAR iniPath[MAXP];
+
+    JoinPath(iniPath, MAXP, dir, L"launcher.ini");
+    WritePrivateProfileStringW(L"launcher", L"iso",
+                               g_image_iso[0] ? g_image_iso : NULL, iniPath);
+    WritePrivateProfileStringW(L"launcher", L"ciso",
+                               g_image_ciso[0] ? g_image_ciso : NULL, iniPath);
+    WritePrivateProfileStringW(L"launcher", L"image",
+                               g_use_ciso_image ? L"ciso" : L"iso", iniPath);
 }
 
 static void ShowError(HWND owner, const WCHAR *text)
@@ -533,6 +601,10 @@ static int RunGameMode(void)
     WCHAR runner[MAXP];
     WCHAR module[MAXP];
     WCHAR iso[MAXP];
+    WCHAR isoIso[MAXP];
+    WCHAR isoCiso[MAXP];
+    WCHAR imageName[MAXP];
+    WCHAR stampBase[MAXP];
     WCHAR gameDir[MAXP];
     WCHAR dolrecomp[MAXP];
     WCHAR logPath[MAXP];
@@ -541,6 +613,7 @@ static int RunGameMode(void)
     WCHAR mainDol[MAXP];
     WCHAR command[MAXP * 4];
     WCHAR message[MAXP];
+    BOOL usedCiso = FALSE;
     BOOL haveGame = FALSE;
     DWORD code = 1;
 
@@ -554,7 +627,8 @@ static int RunGameMode(void)
 
     JoinPath(runner, MAXP, dir, L"moderngekko-run.exe");
     JoinPath(module, MAXP, dir, L"gGQPE78_recomp.dll");
-    JoinPath(iso, MAXP, dir, L"Game.iso");
+    JoinPath(isoIso, MAXP, dir, L"Game.iso");
+    JoinPath(isoCiso, MAXP, dir, L"Game.ciso");
     JoinPath(gameDir, MAXP, dir, L"Game");
     JoinPath(dolrecomp, MAXP, dir, L"dolrecomp.exe");
     JoinPath(logPath, MAXP, dir, L"Spongebob.log");
@@ -569,35 +643,59 @@ static int RunGameMode(void)
 
     EnsureKeyboardProfile();
 
-    if (FileExists(iso) && FileExists(mainDol) &&
-        GetIsoStamp(iso, stamp, MAXP) && StampMatches(stampFile, stamp))
+    if (!FileExists(isoIso) && !FileExists(isoCiso))
     {
-        haveGame = TRUE;
+        ShowError(NULL, L"Game.iso or Game.ciso is missing from the Spongebob folder.\n\nBuild again from launcher.exe.");
+        return 1;
+    }
+    if (FileExists(isoIso) && FileExists(isoCiso))
+    {
+        WCHAR iniPath[MAXP];
+        WCHAR imageMode[32];
+        JoinPath(iniPath, MAXP, dir, L"launcher.ini");
+        GetPrivateProfileStringW(L"launcher", L"image", L"iso", imageMode, 32, iniPath);
+        usedCiso = _wcsicmp(imageMode, L"ciso") == 0;
+    }
+    else
+    {
+        usedCiso = !FileExists(isoIso);
+    }
+    CopyString(iso, MAXP, usedCiso ? isoCiso : isoIso);
+    CopyString(imageName, MAXP, usedCiso ? L"Game.ciso" : L"Game.iso");
+
+    if (FileExists(iso) && FileExists(mainDol) &&
+        GetIsoStamp(iso, stampBase, MAXP))
+    {
+        StringCchPrintfW(stamp, MAXP, L"%s:%s", stampBase, usedCiso ? L"ciso" : L"iso");
+        if (StampMatches(stampFile, stamp))
+            haveGame = TRUE;
     }
 
     if (!haveGame)
     {
-        if (!FileExists(iso))
-        {
-            ShowError(NULL, L"Game.iso is missing from the Spongebob folder.\n\nBuild again from launcher.exe.");
-            return 1;
-        }
         if (!FileExists(dolrecomp))
         {
             ShowError(NULL, L"dolrecomp.exe is missing from the Spongebob folder.\n\nBuild again from launcher.exe.");
             return 1;
         }
-        if (!GetIsoStamp(iso, stamp, MAXP))
+        if (!GetIsoStamp(iso, stampBase, MAXP))
         {
-            ShowError(NULL, L"Could not read Game.iso.");
+            StringCchPrintfW(message, MAXP, L"Could not read %s.", imageName);
+            ShowError(NULL, message);
             return 1;
         }
-        if (MessageBoxW(NULL,
-                        L"Spongebob.exe will unpack the game files from Game.iso.\n\n"
-                        L"This happens once and can take a moment. Click OK to continue.",
-                        APP_TITLE, MB_OKCANCEL | MB_ICONINFORMATION) != IDOK)
+        StringCchPrintfW(stamp, MAXP, L"%s:%s", stampBase, usedCiso ? L"ciso" : L"iso");
         {
-            return 0;
+            WCHAR prompt[MAXP];
+            StringCchPrintfW(prompt, MAXP,
+                             L"Spongebob.exe will unpack the game files from %s.\n\n"
+                             L"This happens once and can take a moment. Click OK to continue.",
+                             imageName);
+            if (MessageBoxW(NULL, prompt, APP_TITLE,
+                            MB_OKCANCEL | MB_ICONINFORMATION) != IDOK)
+            {
+                return 0;
+            }
         }
         if (FileExists(mainDol))
         {
@@ -613,7 +711,8 @@ static int RunGameMode(void)
             code != 0 || !FileExists(mainDol))
         {
             StringCchPrintfW(message, MAXP,
-                             L"Could not unpack Game.iso.\n\nThe log is here:\n%s", logPath);
+                             L"Could not unpack %s.\n\nThe log is here:\n%s",
+                             imageName, logPath);
             ShowError(NULL, message);
             return 1;
         }
@@ -734,7 +833,7 @@ static void FinishBuild(DWORD code)
     {
         SetWindowTextW(g_status, L"Build complete. Click Play to start the game.");
         StringCchPrintfW(message, MAXP,
-                         L"Build complete.\n\nSpongebob.exe and Game.iso are in:\n%s\\Spongebob\n\n"
+                         L"Build complete.\n\nSpongebob.exe and the disc image are in:\n%s\\Spongebob\n\n"
                          L"Click Play to start the game.", g_root);
         ShowInfo(g_hwnd, message);
         SetFocus(g_btnPlay);
@@ -767,7 +866,13 @@ static void StartBuild(void)
 
     if (g_iso[0] == L'\0' || !FileExists(g_iso))
     {
-        ShowError(g_hwnd, L"Select your SpongeBob ISO first.");
+        ShowError(g_hwnd, g_use_ciso_image ? L"Select your SpongeBob CISO first."
+                                           : L"Select your SpongeBob ISO first.");
+        return;
+    }
+    if (!IsSupportedImagePath(g_iso))
+    {
+        ShowError(g_hwnd, L"Select a .iso or .ciso disc image.");
         return;
     }
     if (!DetectGitShell(shPath, MAXP))
@@ -967,7 +1072,8 @@ static void UpdateIsoLabel(void)
     if (g_iso[0] != L'\0' && FileExists(g_iso))
         SetWindowTextW(g_isoLabel, g_iso);
     else
-        SetWindowTextW(g_isoLabel, L"No ISO selected yet.");
+        SetWindowTextW(g_isoLabel, g_use_ciso_image ? L"No CISO selected yet."
+                                                     : L"No ISO selected yet.");
 }
 
 static void RefreshReadyStatus(void)
@@ -977,9 +1083,22 @@ static void RefreshReadyStatus(void)
     if (PackageExists())
         SetWindowTextW(g_status, L"Ready. Click Play to start the game.");
     else if (g_iso[0] != L'\0' && FileExists(g_iso))
-        SetWindowTextW(g_status, L"ISO selected. Click Build to create Spongebob.exe.");
+        SetWindowTextW(g_status, g_use_ciso_image
+                                   ? L"CISO selected. Click Build to create Spongebob.exe."
+                                   : L"ISO selected. Click Build to create Spongebob.exe.");
     else
-        SetWindowTextW(g_status, L"Select your SpongeBob ISO to begin.");
+        SetWindowTextW(g_status, L"Select your SpongeBob ISO or CISO to begin.");
+}
+
+static void SelectImageFormat(BOOL useCiso)
+{
+    g_use_ciso_image = useCiso;
+    SyncActiveImage();
+    SaveImageSettings(g_root);
+    CheckDlgButton(g_hwnd, IDC_IMAGE_ISO, g_use_ciso_image ? BST_UNCHECKED : BST_CHECKED);
+    CheckDlgButton(g_hwnd, IDC_IMAGE_CISO, g_use_ciso_image ? BST_CHECKED : BST_UNCHECKED);
+    UpdateIsoLabel();
+    RefreshReadyStatus();
 }
 
 static void SelectIso(void)
@@ -987,28 +1106,34 @@ static void SelectIso(void)
     OPENFILENAMEW ofn;
     WCHAR file[MAXP];
     WCHAR initialDir[MAXP];
-    WCHAR iniPath[MAXP];
+    const WCHAR *basePath;
 
     file[0] = L'\0';
     ZeroMemory(&ofn, sizeof(ofn));
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = g_hwnd;
-    ofn.lpstrFilter = L"GameCube disc image (*.iso)\0*.iso\0All files (*.*)\0*.*\0";
+    ofn.lpstrFilter = g_use_ciso_image
+                          ? L"CISO disc image (*.ciso)\0*.ciso\0All files (*.*)\0*.*\0"
+                          : L"GameCube disc image (*.iso)\0*.iso\0All files (*.*)\0*.*\0";
     ofn.lpstrFile = file;
     ofn.nMaxFile = MAXP;
-    ofn.lpstrTitle = L"Select your Battle for Bikini Bottom ISO";
+    ofn.lpstrTitle = g_use_ciso_image
+                         ? L"Select your Battle for Bikini Bottom CISO"
+                         : L"Select your Battle for Bikini Bottom ISO";
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
 
     initialDir[0] = L'\0';
-    if (g_iso[0] != L'\0')
+    basePath = g_iso[0] != L'\0' ? g_iso
+                                 : (g_use_ciso_image ? g_image_iso : g_image_ciso);
+    if (basePath[0] != L'\0')
     {
-        WCHAR *slash = wcsrchr(g_iso, L'\\');
+        WCHAR *slash = wcsrchr(basePath, L'\\');
         if (slash)
         {
-            size_t len = (size_t)(slash - g_iso);
+            size_t len = (size_t)(slash - basePath);
             if (len < MAXP)
             {
-                wcsncpy(initialDir, g_iso, len);
+                wcsncpy(initialDir, basePath, len);
                 initialDir[len] = L'\0';
                 ofn.lpstrInitialDir = initialDir;
             }
@@ -1017,12 +1142,30 @@ static void SelectIso(void)
 
     if (!GetOpenFileNameW(&ofn))
         return;
+    if (!IsSupportedImagePath(file))
+    {
+        ShowError(g_hwnd, L"Pick a .iso or .ciso disc image.");
+        return;
+    }
 
-    CopyString(g_iso, MAXP, file);
-    JoinPath(iniPath, MAXP, g_root, L"launcher.ini");
-    WritePrivateProfileStringW(L"launcher", L"iso", g_iso, iniPath);
+    if (IsCisoPath(file))
+    {
+        CopyString(g_image_ciso, MAXP, file);
+        g_use_ciso_image = TRUE;
+    }
+    else
+    {
+        CopyString(g_image_iso, MAXP, file);
+        g_use_ciso_image = FALSE;
+    }
+    SyncActiveImage();
+    SaveImageSettings(g_root);
+    CheckDlgButton(g_hwnd, IDC_IMAGE_ISO, g_use_ciso_image ? BST_UNCHECKED : BST_CHECKED);
+    CheckDlgButton(g_hwnd, IDC_IMAGE_CISO, g_use_ciso_image ? BST_CHECKED : BST_UNCHECKED);
     UpdateIsoLabel();
-    SetWindowTextW(g_status, L"ISO selected. Click Build to create Spongebob.exe.");
+    SetWindowTextW(g_status, g_use_ciso_image
+                                ? L"CISO selected. Click Build to create Spongebob.exe."
+                                : L"ISO selected. Click Build to create Spongebob.exe.");
 }
 
 static void PlayGame(void)
@@ -1126,8 +1269,6 @@ static HFONT MakeFont(int points, int weight, const WCHAR *face)
 
 static void CreateControls(HWND hwnd)
 {
-    WCHAR iniPath[MAXP];
-
     g_fontTitle = MakeFont(20, FW_SEMIBOLD, L"Segoe UI");
     g_fontSubtitle = MakeFont(10, FW_NORMAL, L"Segoe UI");
     g_fontNormal = MakeFont(10, FW_NORMAL, L"Segoe UI");
@@ -1136,17 +1277,23 @@ static void CreateControls(HWND hwnd)
 
     MakeStatic(hwnd, L"Battle for Bikini Bottom", 28, 22, 604, 36, g_fontTitle, SS_LEFT | SS_SIMPLE);
     MakeStatic(hwnd, L"Static recompilation launcher", 28, 60, 604, 20, g_fontSubtitle, SS_LEFT | SS_SIMPLE);
-    MakeStatic(hwnd, L"Selected ISO", 28, 104, 604, 20, g_fontBold, SS_LEFT | SS_SIMPLE);
-    g_isoLabel = MakeStatic(hwnd, L"No ISO selected yet.", 28, 128, 604, 46, g_fontNormal, SS_LEFT);
+    MakeStatic(hwnd, L"Selected disc image (ISO or CISO)", 28, 104, 360, 20,
+               g_fontBold, SS_LEFT | SS_SIMPLE);
+    MakeButton(hwnd, L"ISO (.iso)", IDC_IMAGE_ISO, 396, 100, 110, 28,
+               BS_AUTORADIOBUTTON | WS_GROUP);
+    MakeButton(hwnd, L"CISO (.ciso)", IDC_IMAGE_CISO, 506, 100, 126, 28,
+               BS_AUTORADIOBUTTON);
+    g_isoLabel = MakeStatic(hwnd, L"No disc image selected yet.", 28, 128, 604, 46,
+                            g_fontNormal, SS_LEFT);
 
-    g_btnSelect = MakeButton(hwnd, L"Select ISO...", IDC_SELECT_ISO, 28, 196, 150, 38, BS_PUSHBUTTON);
+    g_btnSelect = MakeButton(hwnd, L"Select Image...", IDC_SELECT_ISO, 28, 196, 150, 38, BS_PUSHBUTTON);
     g_btnBuild = MakeButton(hwnd, L"Build", IDC_BUILD, 190, 196, 110, 38, BS_PUSHBUTTON);
     MakeButton(hwnd, L"Controls...", IDC_CONTROLS, 312, 196, 120, 38, BS_PUSHBUTTON);
     g_btnPlay = MakeButton(hwnd, L"Play", IDC_PLAY, 470, 196, 162, 38, BS_DEFPUSHBUTTON);
 
-    g_status = MakeStatic(hwnd, L"Select your SpongeBob ISO to begin.", 28, 254, 604, 22,
+    g_status = MakeStatic(hwnd, L"Select your SpongeBob ISO or CISO to begin.", 28, 254, 604, 22,
                           g_fontNormal, SS_LEFT | SS_ENDELLIPSIS);
-    MakeStatic(hwnd, L"First build unpacks the disc, builds the game, and saves Spongebob.exe with Game.iso.",
+    MakeStatic(hwnd, L"First build unpacks the disc, builds the game, and saves Spongebob.exe with Game.iso or Game.ciso.",
                28, 282, 604, 20, g_fontSmall, SS_LEFT | SS_SIMPLE);
 
     g_btnInstall = MakeButton(hwnd, L"Install Requirements", IDC_INSTALL, 28, 312, 220, 36, BS_PUSHBUTTON);
@@ -1160,9 +1307,10 @@ static void CreateControls(HWND hwnd)
     MakeStatic(hwnd, L"Static is the default. JIT can be faster at higher resolution.",
                28, 432, 604, 20, g_fontSmall, SS_LEFT | SS_SIMPLE);
 
-    JoinPath(iniPath, MAXP, g_root, L"launcher.ini");
-    GetPrivateProfileStringW(L"launcher", L"iso", L"", g_iso, MAXP, iniPath);
+    LoadImageSettings(g_root);
     g_use_jit = ReadCoreSetting(g_root);
+    CheckDlgButton(hwnd, IDC_IMAGE_ISO, g_use_ciso_image ? BST_UNCHECKED : BST_CHECKED);
+    CheckDlgButton(hwnd, IDC_IMAGE_CISO, g_use_ciso_image ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hwnd, IDC_CORE_STATIC, g_use_jit ? BST_UNCHECKED : BST_CHECKED);
     CheckDlgButton(hwnd, IDC_CORE_JIT, g_use_jit ? BST_CHECKED : BST_UNCHECKED);
     UpdateIsoLabel();
@@ -1339,6 +1487,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
             case IDC_SELECT_ISO:
                 SelectIso();
                 break;
+            case IDC_IMAGE_ISO:
+                SelectImageFormat(FALSE);
+                break;
+            case IDC_IMAGE_CISO:
+                SelectImageFormat(TRUE);
+                break;
             case IDC_BUILD:
                 StartBuild();
                 break;
@@ -1425,7 +1579,6 @@ static int RunLauncher(HINSTANCE instance)
     HDC screen;
     RECT rc;
     RECT workArea;
-    WCHAR iniPath[MAXP];
     int width;
     int height;
     int x;
@@ -1448,8 +1601,7 @@ static int RunLauncher(HINSTANCE instance)
     if (!GetExecutableDirectory(g_root, MAXP))
         return 1;
     StringCchPrintfW(g_logPath, MAXP, L"%s\\launcher-build.log", g_root);
-    JoinPath(iniPath, MAXP, g_root, L"launcher.ini");
-    GetPrivateProfileStringW(L"launcher", L"iso", L"", g_iso, MAXP, iniPath);
+    LoadImageSettings(g_root);
 
     ZeroMemory(&wc, sizeof(wc));
     wc.cbSize = sizeof(wc);
